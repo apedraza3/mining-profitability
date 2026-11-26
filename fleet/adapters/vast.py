@@ -16,7 +16,7 @@ and parsed tolerantly: any per-day / per-machine lists of numeric *earn* fields 
 import json
 import time
 
-from fleet import settings
+from fleet import settings, store
 from fleet.adapters.base import Adapter
 
 API = "https://console.vast.ai/api/v0"
@@ -51,18 +51,86 @@ def rented_gpus(occupancy) -> int | None:
     return sum(1 for tok in occupancy.split() if tok.lower() != "x")
 
 
+# A renter's container holds VRAM even when it computes nothing; a miner or idle GPU doesn't
+BUSY_MEM_FRACTION = 0.2
+
+
+def parse_public_machines(raw: str) -> list[dict]:
+    """"atp-gpu04=158441:1.00:1" -> [{name, id, price_gpu_hr, gpus}]"""
+    out = []
+    for item in (raw or "").split(","):
+        name, _, rest = item.strip().partition("=")
+        parts = rest.split(":")
+        if not name or not parts[0].strip().isdigit():
+            continue
+        out.append({"name": name.strip(), "id": int(parts[0]),
+                    "price_gpu_hr": _num(parts[1]) if len(parts) > 1 else None,
+                    "gpus": int(parts[2]) if len(parts) > 2 and parts[2].strip().isdigit() else 1})
+    return out
+
+
+def gpu_memory_busy(temps: dict | None) -> bool | None:
+    """True if any GPU has more than BUSY_MEM_FRACTION of its memory in use; None if unknown."""
+    used = (temps or {}).get("mem_used_mib") or []
+    total = (temps or {}).get("mem_total_mib") or []
+    pairs = [(u, t) for u, t in zip(used, total) if u is not None and t]
+    if not pairs:
+        return None
+    return any(u / t > BUSY_MEM_FRACTION for u, t in pairs)
+
+
+def classify_public(listed: bool, busy: bool | None) -> tuple[str, bool | None, bool]:
+    """(status, running, rented) for a machine watched without an API key.
+    Listed = rentable in Vast's public search now. Not listed + VRAM held = a renter has it."""
+    if listed:
+        return "listed, not rented", True, False
+    if busy:
+        return "rented (inferred: off the Vast market, GPU memory in use)", True, True
+    if busy is False:
+        return "off the Vast market and GPU idle (offline or unlisted?)", False, False
+    return "off the Vast market (no GPU data to tell rented from offline)", None, False
+
+
 class VastAdapter(Adapter):
     name = "vast"
     interval_s = 300
 
     def is_configured(self) -> bool:
-        return bool(settings.VAST_API_KEY)
+        return bool(settings.VAST_API_KEY or settings.VAST_PUBLIC_MACHINES)
+
+    def _listed(self, machine_id: int) -> bool:
+        """Public offer search (no key), checked for both verification states."""
+        for verified in (False, True):
+            q = {"machine_id": {"eq": machine_id}, "rentable": {"eq": True},
+                 "verified": {"eq": verified}}
+            offers = (self.get_json(f"{API}/bundles/", params={"q": json.dumps(q)}) or {}).get("offers")
+            if offers:
+                return True
+        return False
+
+    def poll_public(self) -> dict:
+        machines = []
+        for m in parse_public_machines(settings.VAST_PUBLIC_MACHINES):
+            listed = self._listed(m["id"])
+            busy = gpu_memory_busy(store.read_account(f"gputemps:{m['name']}"))
+            status, running, rented = classify_public(listed, busy)
+            est = m["price_gpu_hr"] * m["gpus"] * 24 if rented and m["price_gpu_hr"] else None
+            machines.append({
+                "machine_key": f"vast:{m['id']}", "source": self.name, "name": m["name"],
+                "kind": "rental_server", "location": None, "running": running, "status": status,
+                "extra": {"id": m["id"], "listed": listed, "gpu_memory_busy": busy,
+                          "price_gpu_hr": m["price_gpu_hr"], "num_gpus": m["gpus"],
+                          "est_usd_day": est, "mode": "public (no API key)"},
+            })
+        return {"machines": machines, "accounts": {}}
 
     def _get(self, path, params):
         return self.get_json(f"{API}{path}", params=params,
                              headers={"Authorization": f"Bearer {settings.VAST_API_KEY}"})
 
     def poll(self) -> dict:
+        if not settings.VAST_API_KEY:
+            return self.poll_public()
         machines_raw = (self._get("/machines", {"owner": "me"}) or {}).get("machines") or []
         today = time.time() / DAY_S
         earnings = self._get("/users/me/machine-earnings",

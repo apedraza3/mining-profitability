@@ -261,6 +261,18 @@ def read_ledger(since: str = "", until: str = "9999") -> list[dict]:
     return out
 
 
+def read_account(account_key: str) -> dict | None:
+    with connect(readonly=True) as conn:
+        if conn is None:
+            return None
+        try:
+            row = conn.execute("SELECT data FROM account_state WHERE account_key=?",
+                               (account_key,)).fetchone()
+        except sqlite3.OperationalError:
+            return None
+    return json.loads(row["data"]) if row else None
+
+
 def read_machine_events(since_iso: str = "") -> list[dict]:
     with connect(readonly=True) as conn:
         if conn is None:

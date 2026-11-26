@@ -63,6 +63,9 @@ FAN_DOWN_HOLD_S = int(os.getenv("FAN_DOWN_HOLD_S", "600"))
 
 # Vast.ai host account. Create it restricted to machine_read + billing_read.
 VAST_API_KEY = os.getenv("VAST_API_KEY", "")
+# Without a key: watch listed machines through Vast's public offer search.
+# name=machine_id:host $ per GPU-hour:GPUs, e.g. atp-gpu04=158441:1.00:1
+VAST_PUBLIC_MACHINES = os.getenv("VAST_PUBLIC_MACHINES", "")
 
 # Kryptex pool, wallet-keyed and public: "coin:address,coin:address"
 KRYPTEX_WALLETS = [

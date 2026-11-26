@@ -683,9 +683,16 @@ def build_fleet(inventory_miners=None, inventory_locations=None) -> dict:
         elif device and device["source"] == "vast":
             vast_id = str((device.get("extra") or {}).get("id"))
             earned_7d = (vast_earnings.get("per_machine_7d_usd") or {}).get(vast_id)
+            est = (device.get("extra") or {}).get("est_usd_day")
             if earned_7d is not None:
                 expected_usd = earned_7d / 7
                 expected_basis = "Vast earnings, average of the last 7 days (actual, after Vast's fee)"
+            elif est:
+                x = device.get("extra") or {}
+                expected_usd = est
+                expected_basis = (f"ESTIMATE: listed ${x.get('price_gpu_hr'):.2f}/GPU-hr x "
+                                  f"{x.get('num_gpus')} GPU x 24 h, before Vast's fee; a renter on a "
+                                  "lower bid pays less. Add a Vast API key for actual earnings")
             else:
                 expected_basis = "no Vast earnings breakdown for this machine yet"
         elif hashrate and kx_rate:

@@ -744,3 +744,36 @@ class ManualLedger(unittest.TestCase):
         self.assertEqual(len(entries), 1)
         self.assertEqual((entries[0]["coin"], entries[0]["amount"], entries[0]["usd"]), ("CLORE", 110995.2, None))
         self.assertEqual(len(errors), 2)
+
+
+class VastPublic(unittest.TestCase):
+    def test_parse_and_classify(self):
+        self.assertEqual(vast.parse_public_machines("atp-gpu04=158441:1.00:1, bad, x=abc"),
+                         [{"name": "atp-gpu04", "id": 158441, "price_gpu_hr": 1.0, "gpus": 1}])
+        self.assertTrue(vast.gpu_memory_busy({"mem_used_mib": [90446], "mem_total_mib": [97887]}))
+        self.assertFalse(vast.gpu_memory_busy({"mem_used_mib": [500], "mem_total_mib": [97887]}))
+        self.assertIsNone(vast.gpu_memory_busy({"temps_c": [50]}))
+        self.assertEqual(vast.classify_public(True, True)[:2], ("listed, not rented", True))
+        self.assertTrue(vast.classify_public(False, True)[2])
+        self.assertEqual(vast.classify_public(False, False)[1:], (False, False))
+        self.assertIsNone(vast.classify_public(False, None)[1])
+
+    def test_parse_nvidia_memory_columns(self):
+        got = gpu_temps.parse_nvidia("0, 47, N/A, 25.26, 90446, 97887\n")
+        self.assertEqual((got["mem_used_mib"], got["mem_total_mib"]), ([90446.0], [97887.0]))
+        self.assertNotIn("mem_used_mib", gpu_temps.parse_nvidia("0, 47, N/A, 25.26\n"))
+
+    def _poll(self, listed, temps):
+        a = vast.VastAdapter()
+        with mock.patch.object(vast.settings, "VAST_API_KEY", ""), \
+             mock.patch.object(vast.settings, "VAST_PUBLIC_MACHINES", "atp-gpu04=158441:1.00:1"), \
+             mock.patch.object(a, "_listed", return_value=listed), \
+             mock.patch.object(vast.store, "read_account", return_value=temps):
+            return a.poll()["machines"][0]
+
+    def test_public_poll(self):
+        m = self._poll(False, {"mem_used_mib": [90446], "mem_total_mib": [97887]})
+        self.assertTrue(m["status"].startswith("rented"))
+        self.assertEqual(m["extra"]["est_usd_day"], 24.0)
+        m = self._poll(True, None)
+        self.assertEqual((m["status"], m["extra"]["est_usd_day"]), ("listed, not rented", None))

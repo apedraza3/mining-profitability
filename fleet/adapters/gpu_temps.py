@@ -2,7 +2,7 @@
 
 Each rig's authorized_keys pins this key to ONE command and to the VM's address, e.g.
   from="192.168.1.129",command="nvidia-smi --query-gpu=index,temperature.gpu,temperature.memory,
-  power.draw --format=csv,noheader,nounits",no-port-forwarding,no-X11-forwarding,
+  power.draw,memory.used,memory.total --format=csv,noheader,nounits",no-port-forwarding,no-X11-forwarding,
   no-agent-forwarding,no-pty ssh-ed25519 ... fleet-temps@mining-dashboard
 so whatever the client asks for, the rig only ever prints its temperatures.
 
@@ -40,15 +40,24 @@ def _num(v):
 
 
 def parse_nvidia(text: str) -> dict:
-    temps, mem, power = [], [], []
+    """index, temperature.gpu, temperature.memory, power.draw[, memory.used, memory.total].
+    The two memory columns are optional (older forced commands don't send them); a rental
+    container holding VRAM is the only sign of a renter when the GPU is otherwise idle."""
+    temps, mem, power, used, total = [], [], [], [], []
     for line in text.splitlines():
         parts = [p.strip() for p in line.split(",")]
         if len(parts) < 2 or not parts[0].isdigit():
             continue
-        temps.append(_num(parts[1]))
-        mem.append(_num(parts[2]) if len(parts) > 2 else None)
-        power.append(_num(parts[3]) if len(parts) > 3 else None)
-    return {"temps_c": temps, "mem_temps_c": mem, "power_w": power}
+        col = lambda i: _num(parts[i]) if len(parts) > i else None  # noqa: E731
+        temps.append(col(1))
+        mem.append(col(2))
+        power.append(col(3))
+        used.append(col(4))
+        total.append(col(5))
+    out = {"temps_c": temps, "mem_temps_c": mem, "power_w": power}
+    if any(v is not None for v in used):
+        out["mem_used_mib"], out["mem_total_mib"] = used, total
+    return out
 
 
 def parse_hiveos(text: str) -> dict:
