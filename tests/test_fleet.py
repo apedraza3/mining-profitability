@@ -716,6 +716,38 @@ class Parked(unittest.TestCase):
         self.assertEqual(row["status"], "off (for sale)")
         self.assertEqual(alerts._problems(f, {"machines": [], "accounts": []}), [])
 
+    def test_hidden_clore_server_is_parked_not_alerted(self):
+        # Rig moved to Vast; its old Clore server is hidden and offline on purpose
+        state = {"sources": [], "accounts": [], "machines": [
+            {"machine_key": "clore:y", "source": "clore", "name": "LINUX_old", "kind": "rental_server",
+             "location": "clore", "running": False, "status": "offline",
+             "extra": {"visibility": "hidden"}, "fetched_at": iso(10)}]}
+        inv = [{"id": 3, "name": "rig-c", "aliases": ["LINUX_old"], "location_id": "h",
+                "wattage": 1000, "status": "active"}]
+        with mock.patch.object(view.store, "read_all", return_value=state):
+            f = view.build_fleet(inv, [{"id": "h", "name": "home"}])
+        row = f["machines"][0]
+        self.assertEqual(row["parked"], "hidden on Clore")
+        self.assertEqual(alerts._problems(f, {"machines": [], "accounts": []}), [])
+
+    def test_stale_worker_on_old_coin_does_not_hide_live_worker(self):
+        # Same worker name on two Kryptex coins: an old PRL entry (stale, zero) and the live QTC one
+        state = {"sources": [], "accounts": [], "machines": [
+            {"machine_key": "kryptex:qtc:rig58", "source": "kryptex", "name": "rig58", "kind": "asic",
+             "location": None, "running": True, "status": "online", "algorithm": "qtc",
+             "hashrate_hs": 2.7e9, "extra": {"agent": "SRBMiner-MULTI/3.9.3"}, "fetched_at": iso(10)},
+            {"machine_key": "kryptex:prl:rig58", "source": "kryptex", "name": "rig58", "kind": "asic",
+             "location": None, "running": False, "status": "online", "algorithm": "prl",
+             "hashrate_hs": 0.0, "extra": {"agent": "SRBMiner-MULTI/3.5.4"}, "fetched_at": iso(10 ** 6)}]}
+        with mock.patch.object(view.store, "read_all", return_value=state):
+            f = view.build_fleet([], [])
+        row = next(r for r in f["machines"] if r["name"] == "rig58")
+        self.assertTrue(row["running"])
+        self.assertEqual(row["hashrate_hs"], 2.7e9)
+        self.assertEqual(row["stale_sources"], [])
+        self.assertEqual(row["detail"]["kryptex"]["agent"], "SRBMiner-MULTI/3.9.3")
+        self.assertEqual(alerts._problems(f, {"machines": [], "accounts": []}), [])
+
 
 class Prices(unittest.TestCase):
     def test_parse_chart_last_point_per_day_wins(self):

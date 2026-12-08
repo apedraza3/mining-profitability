@@ -52,6 +52,21 @@ def norm_algo(name: str) -> str:
     return re.sub(r"[^a-z0-9]", "", (name or "").lower())
 
 
+def _best_per_source(members: list[dict], intervals: dict) -> list[dict]:
+    """Keep one member per source: fresh before stale, running before not, then the highest
+    hashrate. Order of first appearance per source is kept."""
+    def score(m):
+        age = _age_s(m.get("fetched_at"))
+        fresh = age is not None and age <= 3 * intervals.get(m["source"], 300)
+        return (fresh, m.get("running") is True, m.get("hashrate_hs") or 0)
+    best: dict[str, dict] = {}
+    for m in members:
+        cur = best.get(m["source"])
+        if cur is None or score(m) > score(cur):
+            best[m["source"]] = m
+    return list(best.values())
+
+
 def _age_s(iso: str | None) -> float | None:
     if not iso:
         return None
@@ -592,6 +607,10 @@ def build_fleet(inventory_miners=None, inventory_locations=None) -> dict:
 
     rows = []
     for key, members in groups.items():
+        # One row per source. A source can report the same name twice (e.g. a Kryptex worker
+        # left on an old coin after the rig switched coins): keep the fresh, working one, so a
+        # stale leftover can't hide the live worker and raise a false "down" alert.
+        members = _best_per_source(members, intervals)
         by_source = {m["source"]: m for m in members}
         device = next((by_source[s] for s in DEVICE_PRIORITY if s in by_source), None)
         pool = next((by_source[s] for s in POOL_SOURCES if s in by_source), None)
@@ -712,6 +731,10 @@ def build_fleet(inventory_miners=None, inventory_locations=None) -> dict:
         net_loaded = (net_marginal - (demand_usd or 0) if net_marginal is not None else None)
 
         parked = parked_label(inv)
+        if (not parked and device and device["source"] == "clore" and running is not True
+                and ((device.get("extra") or {}).get("visibility") or "").lower() == "hidden"):
+            # Hidden on Clore = taken off the market on purpose (e.g. the rig moved to Vast)
+            parked = "hidden on Clore"
         if parked and running is not True:
             status = f"off ({parked})"
 
