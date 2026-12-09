@@ -64,6 +64,24 @@ class HomeAssistantAdapter(Adapter):
         except Exception:
             return None
 
+    def _outdoor(self) -> dict:
+        """Outside air from Home Assistant's weather entity (HA_WEATHER_ENTITY; blank = off).
+
+        Optional: a missing entity or bad value just leaves the outdoor fields as None.
+        """
+        if not settings.HA_WEATHER_ENTITY:
+            return {}
+        w = self._maybe(settings.HA_WEATHER_ENTITY) or {}
+        attrs = w.get("attributes") or {}
+        temp_c = to_celsius(_num(attrs.get("temperature")), attrs.get("temperature_unit") or "°F")
+        rh = _num(attrs.get("humidity"))
+        return {
+            "outdoor_temp_f": round(temp_c * 9 / 5 + 32, 1) if temp_c is not None else None,
+            "outdoor_humidity_pct": round(rh, 1) if rh is not None else None,
+            "outdoor_condition": w.get("state"),
+            "outdoor_measured_at": w.get("last_updated"),
+        }
+
     def poll(self) -> dict:
         p = settings.HA_PREFIX
         temp = self._state(f"sensor.{p}_temperature")      # must work, else the source errors
@@ -93,5 +111,6 @@ class HomeAssistantAdapter(Adapter):
             "dew_point_f": round(dew_c * 9 / 5 + 32, 1) if dew_c is not None else None,
             "fans": fans,
             "measured_at": temp.get("last_updated"),
+            **self._outdoor(),
         }
         return {"machines": [], "accounts": {"climate:basement": climate}}

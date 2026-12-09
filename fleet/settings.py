@@ -43,6 +43,7 @@ HA_TOKEN = os.getenv("HA_TOKEN", "")
 HA_PREFIX = os.getenv("HA_PREFIX", "new_device")
 HA_PROBE_LABEL = os.getenv("HA_PROBE_LABEL", "Hot aisle")   # where the controller's probe hangs
 HA_FAN_PORTS = os.getenv("HA_FAN_PORTS", "1:S8 exhaust (port 1),2:S8 exhaust (port 2)")
+HA_WEATHER_ENTITY = os.getenv("HA_WEATHER_ENTITY", "weather.forecast_home")  # outdoor air; blank = off
 
 # GPU temps over SSH, read-only forced command (see fleet/adapters/gpu_temps.py):
 # name=user@host:format,...  format nvidia | hiveos

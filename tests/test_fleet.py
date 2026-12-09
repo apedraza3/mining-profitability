@@ -95,6 +95,24 @@ class HomeAssistantClimate(unittest.TestCase):
         self.assertEqual((c["temp_f"], c["humidity_pct"]), (85.0, 13.7))
         self.assertEqual(c["fans"][0], {"port": 1, "label": "S8 A", "speed": 6.0, "mode": "On", "online": True})
         self.assertEqual(c["fans"][1]["online"], False)  # port 2 missing -> offline, not an error
+        self.assertIsNone(c["outdoor_temp_f"])  # no weather entity -> blank, not an error
+
+    def test_poll_reads_outdoor_weather(self):
+        states = {
+            "sensor.new_device_temperature": {"state": "68.5", "attributes": {"unit_of_measurement": "°F"}},
+            "weather.forecast_home": {"state": "clear-night", "last_updated": "2026-12-08T23:51:57+00:00",
+                                      "attributes": {"temperature": 6.7, "temperature_unit": "°C",
+                                                     "humidity": 58}},
+        }
+        with mock.patch.object(homeassistant.settings, "HA_TOKEN", "t"), \
+                mock.patch.object(homeassistant.settings, "HA_FAN_PORTS", ""), \
+                mock.patch.object(homeassistant.HomeAssistantAdapter, "_state",
+                                  side_effect=lambda eid: states[eid] if eid in states else (_ for _ in ()).throw(KeyError(eid))):
+            c = homeassistant.HomeAssistantAdapter().poll()["accounts"]["climate:basement"]
+        self.assertEqual((c["outdoor_temp_f"], c["outdoor_humidity_pct"], c["outdoor_condition"]),
+                         (44.1, 58.0, "clear-night"))
+        fleet = {"summary": {"climate": c}, "machines": []}
+        self.assertEqual(history.compact(fleet)["outdoor_temp_f"], 44.1)
 
 
 class GpuTemps(unittest.TestCase):
