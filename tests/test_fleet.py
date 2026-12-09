@@ -553,6 +553,33 @@ class History(unittest.TestCase):
         self.assertEqual(len(pts), 1)
         self.assertEqual(pts[0]["meter_w"], 9000)
 
+    def test_rig_temps_keep_fan_excluded_rigs_and_drop_stale(self):
+        snap = {"accounts": [
+                    {"account_key": "gputemps:rig58FCFE", "fetched_at": iso(60),
+                     "data": {"name": "rig58FCFE", "temps_c": [69.0, 73.0, None],
+                              "hotspot_temps_c": [88.0, 93.0], "mem_temps_c": [None]}},
+                    {"account_key": "gputemps:atp-gpu01", "fetched_at": iso(3600 * 24),
+                     "data": {"name": "atp-gpu01", "temps_c": [70.0]}},
+                    {"account_key": "gputemps:bad", "fetched_at": iso(60),
+                     "data": {"name": "bad", "temps_c": [50.0], "error": "ssh failed"}}],
+                "machines": [{"name": "Z15", "temp_max": 84.0, "fetched_at": iso(60)},
+                             {"name": "old", "temp_max": 60.0, "fetched_at": iso(3600)},
+                             {"name": "rig58FCFE", "temp_max": 10.0, "fetched_at": iso(60)}]}
+        self.assertEqual(history.rig_temps(snap),
+                         {"rig58FCFE": 73.0, "rig58FCFE hotspot": 93.0, "Z15": 84.0})
+
+    def test_hourly_rollup_keeps_rig_temp_averages_and_peaks(self):
+        store.init_db()
+        base = datetime(2026, 12, 8, 10, tzinfo=timezone.utc)
+        for i, t in enumerate((70.0, 82.0, 74.0)):
+            store.record_snapshot({"meter_w": 9000, "rig_temps": {"rig58FCFE": t}},
+                                  ts=(base + timedelta(minutes=5 * i)).isoformat())
+        history.rollup(now=base + timedelta(hours=1, minutes=5))
+        row = store.read_hourly(base.isoformat())[0]
+        data = row["data"] if "data" in row else row
+        self.assertEqual(data["rig_temps"], {"rig58FCFE": 75.33})
+        self.assertEqual(data["rig_temps_max"], {"rig58FCFE": 82.0})
+
     def test_hourly_rollup_backfills_and_is_permanent(self):
         store.init_db()
         base = datetime(2026, 11, 9, 10, tzinfo=timezone.utc)

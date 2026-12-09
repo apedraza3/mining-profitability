@@ -70,9 +70,53 @@ def _build_with_inventory() -> dict:
     return build_fleet(inv.get_all_miners(), inv.get_all_locations())
 
 
+RIG_TEMP_MAX_AGE_S = 900
+
+
+def _max_num(values) -> float | None:
+    nums = [v for v in values or [] if isinstance(v, (int, float))]
+    return max(nums) if nums else None
+
+
+def rig_temps(snapshot: dict) -> dict:
+    """Hottest reading per rig, from every temperature source, whatever FAN_EXCLUDE says.
+
+    The fan controller's "temps" leave out excluded machines (immersion ASICs, rig58), so
+    this keeps their history too. Keys: "<rig>" (GPU core / ASIC chip), "<rig> hotspot",
+    "<rig> mem". Readings older than RIG_TEMP_MAX_AGE_S are left out.
+    """
+    from fleet.view import _age_s
+
+    out = {}
+    for a in snapshot.get("accounts") or []:
+        if not a["account_key"].startswith("gputemps:"):
+            continue
+        d = a.get("data") or {}
+        name = d.get("name") or a["account_key"].split(":", 1)[1]
+        age = _age_s(a.get("fetched_at"))
+        if age is None or age > RIG_TEMP_MAX_AGE_S or d.get("error"):
+            continue
+        for suffix, field in (("", "temps_c"), (" hotspot", "hotspot_temps_c"), (" mem", "mem_temps_c")):
+            v = _max_num(d.get(field))
+            if v is not None:
+                out[name + suffix] = v
+    for m in snapshot.get("machines") or []:
+        if not isinstance(m.get("temp_max"), (int, float)) or m.get("name") in out:
+            continue
+        age = _age_s(m.get("fetched_at"))
+        if age is not None and age <= RIG_TEMP_MAX_AGE_S:
+            out[m["name"]] = m["temp_max"]
+    return out
+
+
 def take_snapshot():
-    """Store the compact totals of the current fleet view."""
-    store.record_snapshot(compact(_build_with_inventory()))
+    """Store the compact totals of the current fleet view, plus every rig's temperatures."""
+    data = compact(_build_with_inventory())
+    try:
+        data["rig_temps"] = rig_temps(store.read_all())
+    except Exception:  # never lose the snapshot over the extra temperatures
+        data["rig_temps"] = {}
+    store.record_snapshot(data)
 
 
 def _bucket_avg(points: list[dict], bucket_s: int) -> list[dict]:
@@ -120,6 +164,13 @@ def summarize_hour(points: list[dict], samples: list[dict]) -> dict:
     avg.pop("ts", None)
     meter = [p["meter_w"] for p in points if isinstance(p.get("meter_w"), (int, float))]
     out = {**avg, "points": len(points)}
+    peaks = {}
+    for p in points:
+        for k, v in (p.get("rig_temps") or {}).items():
+            if isinstance(v, (int, float)) and v > peaks.get(k, float("-inf")):
+                peaks[k] = v
+    if peaks:
+        out["rig_temps_max"] = peaks
     if meter:
         out.update(meter_w_max=max(meter), meter_w_min=min(meter),
                    meter_kwh=round(sum(meter) / len(meter) / 1000, 3))
