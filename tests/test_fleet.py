@@ -17,7 +17,7 @@ _TMP = tempfile.mkdtemp()
 os.environ["FLEET_DB"] = str(Path(_TMP) / "telemetry.db")
 os.environ["FLEET_OVERHEADS"] = str(Path(_TMP) / "none.json")
 
-from fleet import alerts, fan_control, history, snmp, store, tariff, view  # noqa: E402
+from fleet import alerts, fan_control, fan_shadow, history, snmp, store, tariff, view  # noqa: E402
 from fleet.adapters import foreman, gpu_temps, homeassistant, kryptex, lan_asic, pdu, powerpool, vast  # noqa: E402
 from fleet.units import pay_rate_per_hs, to_hs  # noqa: E402
 
@@ -854,3 +854,42 @@ class VastPublic(unittest.TestCase):
         self.assertEqual(m["extra"]["est_usd_day"], 24.0)
         m = self._poll(True, None)
         self.assertEqual((m["status"], m["extra"]["est_usd_day"]), ("listed, not rented", None))
+
+
+class FanShadow(unittest.TestCase):
+    MAIN = {"min": 2, "max": 7, "down_hold_s": 600, "asic_c": (70.0, 85.0), "exclude": [], "stale_s": 600}
+
+    def run_law(self, temps_f, gpu_c=None, start=6, air_fresh=True, step_s=60):
+        cfg, state, out = fan_shadow.config(self.MAIN), {}, None
+        for n, t in enumerate(temps_f):
+            climate = {"temp_f": t, "dew_point_c": 5.0, "fetched_at": iso(30 if air_fresh else 3600)}
+            inputs = []
+            if gpu_c is not None:
+                inputs = [{"name": "rig", "kind": "gpu", "value": gpu_c, "unit": "°C", "stale": False,
+                           "demand": fan_control.ramp(gpu_c, *cfg["gpu_c"])}]
+            out = fan_shadow.decide(climate, inputs, cfg, n * step_s, state, start)
+        return out
+
+    def test_cold_room_steps_down_slowly_to_cold_minimum(self):
+        r = self.run_law([66.0] * 5)
+        self.assertEqual((r["target"], r["reason"]), (6, "below cold floor"))  # holding 10 min
+        r = self.run_law([66.0] * 80)
+        self.assertEqual(r["target"], 1)
+
+    def test_warm_room_ramps_up_limited_rate(self):
+        r = self.run_law([86.0] * 3, start=2)
+        self.assertLessEqual(r["target"], 4)          # +2 per 2 min at most
+        r = self.run_law([86.0] * 30, start=2)
+        self.assertEqual(r["target"], 7)
+
+    def test_gpu_near_limit_overrides_cold_room(self):
+        r = self.run_law([66.0] * 2, gpu_c=86.0, start=2)
+        self.assertEqual((r["target"], r["reason"]), (7, "emergency: hardware at limit"))
+        r = self.run_law([66.0] * 2, gpu_c=83.0, start=2)
+        self.assertEqual(r["reason"], "hardware override")
+        self.assertGreaterEqual(r["target"], 4)
+
+    def test_hot_air_emergency_and_stale_probe_fallback(self):
+        self.assertEqual(self.run_law([96.0], start=2)["target"], 7)
+        r = self.run_law([66.0] * 30, air_fresh=False, start=2)
+        self.assertEqual((r["target"], r["reason"]), (5, "all sensors stale: fallback 5"))

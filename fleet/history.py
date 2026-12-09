@@ -57,6 +57,10 @@ def compact(fleet: dict) -> dict:
         # dry run can be judged afterwards and later tuning has temperature history.
         "fan_target": (sm.get("fan_control") or {}).get("target"),
         "fan_driver": ((sm.get("fan_control") or {}).get("driver") or {}).get("name"),
+        # dry-run candidate law (fleet/fan_shadow.py), logged next to the live one
+        "fan_shadow_target": ((sm.get("fan_control") or {}).get("shadow") or {}).get("target"),
+        "fan_shadow_room": ((sm.get("fan_control") or {}).get("shadow") or {}).get("u_room"),
+        "fan_shadow_reason": ((sm.get("fan_control") or {}).get("shadow") or {}).get("reason"),
         "temps": {i["name"]: i["value"] for i in (sm.get("fan_control") or {}).get("inputs") or []
                   if i.get("name") and isinstance(i.get("value"), (int, float)) and not i.get("stale")},
     }

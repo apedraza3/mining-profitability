@@ -24,13 +24,14 @@ from datetime import datetime, timezone
 
 import requests
 
-from fleet import settings, store
+from fleet import fan_shadow, settings, store
 from fleet.adapters.homeassistant import parse_ports
 from fleet.view import _age_s, norm
 
 logger = logging.getLogger(__name__)
 
 _state = {"last_change": 0.0, "lower_since": None}
+_shadow_state: dict = {}
 
 
 def _pair(raw, default):
@@ -157,6 +158,17 @@ def tick():
     speeds = [fans[p]["speed"] for p in controllable if isinstance(fans[p].get("speed"), (int, float))]
     current = int(round(max(speeds))) if speeds else None
 
+    shadow = None
+    try:  # dry-run candidate law: computed and logged only, never written to the fans
+        scfg = fan_shadow.config(cfg)
+        acct = next((a for a in snap["accounts"] if a["account_key"] == "climate:basement"), {})
+        shadow = fan_shadow.decide({**climate, "fetched_at": acct.get("fetched_at")},
+                                   collect_inputs(snap, scfg), scfg, time.monotonic(),
+                                   _shadow_state, current)
+    except Exception as e:
+        logger.warning("Shadow fan law failed: %s", e)
+        shadow = {"error": str(e)[:200]}
+
     target, driver, reason = decide(inputs, current, cfg, time.monotonic(), _state)
     target = max(cfg["min"], min(cfg["max"], int(target)))
     wrote, error = [], None
@@ -176,5 +188,6 @@ def tick():
         "error": error, "skipped_ports": [p for p in ports if p not in controllable],
         "limits": {"min": cfg["min"], "max": cfg["max"], "air_f": cfg["air_f"],
                    "asic_c": cfg["asic_c"], "gpu_c": cfg["gpu_c"], "gpu_mem_c": cfg["gpu_mem_c"], "gpu_hot_c": cfg["gpu_hot_c"], "exclude": cfg["exclude"]},
+        "shadow": shadow,
         "decided_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
     })
