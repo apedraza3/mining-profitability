@@ -79,7 +79,19 @@
             sm.rows_no_live_source ? 'includes ' + sm.rows_no_live_source + ' estimated (no live source)'
                                    : 'pool pay rate x hashrate');
         card('Power', money(sm.power_usd_day) + '/day',
-            sm.home_rate_kwh ? 'home $' + sm.home_rate_kwh.toFixed(4) + '/kWh' : 'home rate unavailable');
+            sm.home_rate_kwh ? 'home $' + sm.home_rate_kwh.toFixed(4) + '/kWh' +
+                (sm.home_rate_source ? ' (' + sm.home_rate_source + ')' : '') : 'home rate unavailable');
+        var eb = sm.electric_bills;
+        if (eb && eb.all_in_kwh) {
+            var drift = eb.dashboard_kwh && eb.marginal_kwh
+                ? Math.abs(eb.dashboard_kwh - eb.marginal_kwh) / eb.marginal_kwh : 0;
+            card('Electric bills', '$' + eb.all_in_kwh.toFixed(4) + '/kWh all-in',
+                'last ' + eb.year_cycles + ' bills: ' + money(eb.year_usd) + ' for ' +
+                Math.round(eb.year_kwh).toLocaleString() + ' kWh, whole house incl. demand + base' +
+                ' · newest ' + eb.latest_cycle +
+                (drift > 0.02 ? ' · dashboard rate $' + eb.dashboard_kwh.toFixed(4) + ' differs from the bills' : ''),
+                drift > 0.02 ? 'warn' : '');
+        }
         card('Demand share', money(sm.demand_usd_day) + '/day',
             sm.demand_rate_kw_month ? '$' + sm.demand_rate_kw_month.toFixed(2) + '/kW-month' : '');
         var net = sm.net_loaded_usd_day;
@@ -120,7 +132,8 @@
         if (bp && bp.total_w !== null && bp.total_w !== undefined) {
             card('Basement crypto power', (bp.total_w / 1000).toFixed(2) + (bp.unit === 'VA' ? ' kVA' : ' kW'),
                 'all ' + bp.pdus.length + ' PDUs' +
-                (bp.usd_day !== null && bp.usd_day !== undefined ? ' · ≈ ' + money(bp.usd_day) + '/day at home rate' : '') +
+                (bp.usd_day !== null && bp.usd_day !== undefined ? ' · ≈ ' + money(bp.usd_day) + '/day energy' : '') +
+                (bp.all_in_usd_day ? ', ≈ ' + money(bp.all_in_usd_day) + '/day all-in at the bills\' average' : '') +
                 (bp.missing.length ? ' · MISSING ' + bp.missing.join(', ') + ' (partial total)' : ''),
                 bp.missing.length ? 'warn' : '');
         } else if (bp && bp.missing && bp.missing.length) {

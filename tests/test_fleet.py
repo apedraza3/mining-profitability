@@ -361,6 +361,28 @@ class BasementPower(unittest.TestCase):
         self.assertIsNone(view.basement_power_total([]))
 
 
+class ElectricBills(unittest.TestCase):
+    def test_rate_from_newest_itemised_bill_and_all_in_average(self):
+        from fleet import bills
+        path = Path(_TMP) / "bills.csv"
+        path.write_text(
+            "cycle,start,end,kwh,peak_kw,total_usd,wpca,city_tax,franchise,source\n"
+            "A,2026-08-01,2026-09-01,6000,15.0,800.00,0.00706,0.042,0.030,pdf\n"
+            "B,2026-09-01,2026-10-01,5000,18.0,700.00,0.00379,0.042,0.025,pdf\n"
+            "C,2026-11-01,2026-12-01,7000,,1000.00,,,,books\n", encoding="utf-8")
+        rows = bills.load(path)
+        when = datetime(2026, 12, 26, 18, tzinfo=timezone.utc)
+        s = bills.summary(rows, "C", when)
+        self.assertEqual(s["rate_from_cycle"], "B")                 # C has no itemisation
+        self.assertAlmostEqual(s["marginal_kwh"], round((0.08907 + 0.00379) * 1.067, 5))
+        self.assertAlmostEqual(s["all_in_kwh"], round((800 + 700 + 1000) / (6000 + 5000 + 7000), 5))
+        # On Jan 1 the 2027 energy rate applies with the same bill adders
+        s27 = bills.summary(rows, "C", datetime(2027, 1, 2, 18, tzinfo=timezone.utc))
+        self.assertAlmostEqual(s27["marginal_kwh"], round((0.09597 + 0.00379) * 1.067, 5))
+        self.assertIsNone(bills.summary([]))
+        self.assertEqual(bills.load(Path(_TMP) / "missing.csv"), [])
+
+
 class PduCircuits(unittest.TestCase):
     def test_readings_and_split(self):
         accounts = [{"fetched_at": iso(30), "data": {

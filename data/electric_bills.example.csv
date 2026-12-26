@@ -1,0 +1,3 @@
+cycle,start,end,kwh,peak_kw,total_usd,wpca,city_tax,franchise,source
+Example 2026,2026-01-01,2026-02-01,8000,18.5,1100.00,0.00379,0.042,0.025,itemised bill PDF (made-up numbers)
+Example total only,2026-02-01,2026-03-01,7000,,980.00,,,,billing history total only

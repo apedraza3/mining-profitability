@@ -16,3 +16,4 @@ fleet.env
 data/fleet_overheads.json
 data/manual_ledger.csv
 fleet-ssh/
+data/electric_bills.csv

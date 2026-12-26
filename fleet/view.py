@@ -12,7 +12,7 @@ import logging
 import re
 from datetime import datetime, timezone
 
-from fleet import settings, store, tariff
+from fleet import bills, settings, store, tariff
 from fleet.adapters import all_adapters
 from fleet.units import to_hs
 
@@ -277,7 +277,7 @@ def pdu_circuit_readings(pdu_accounts) -> dict:
     return out
 
 
-def basement_power_total(pdu_accounts, home_rate=None) -> dict | None:
+def basement_power_total(pdu_accounts, home_rate=None, all_in_rate=None) -> dict | None:
     """Whole basement crypto power = sum of every PDU's total (the owner: the PDUs carry the
     entire crypto business). PDUs with an error or a stale reading are listed as missing,
     so a partial sum is never shown as the whole."""
@@ -295,9 +295,11 @@ def basement_power_total(pdu_accounts, home_rate=None) -> dict | None:
         counted.append(name)
         va = va or "VA" in (d.get("power_kind") or "")
     out = {"total_w": round(total) if counted else None, "unit": "VA" if va else "W",
-           "pdus": counted, "missing": missing, "usd_day": None}
+           "pdus": counted, "missing": missing, "usd_day": None, "all_in_usd_day": None}
     if counted and home_rate:
         out["usd_day"] = round(total / 1000 * 24 * home_rate, 2)
+    if counted and all_in_rate:
+        out["all_in_usd_day"] = round(total / 1000 * 24 * all_in_rate, 2)
     return out
 
 
@@ -616,6 +618,14 @@ def build_fleet(inventory_miners=None, inventory_locations=None) -> dict:
     btc_usd = prices.get("BTC")
     elec = (accounts.get("electricity:rates") or {}).get("data", {})
     home_rate = elec.get("marginal_energy_rate")
+    home_rate_source = "electricity dashboard settings" if home_rate else None
+    bill_info = bills.summary(bills.load(bills.BILLS_PATH), settings.CORE_SCHEDULE)
+    if bill_info and bill_info.get("marginal_kwh"):
+        if home_rate:
+            bill_info["dashboard_kwh"] = home_rate
+        home_rate = bill_info["marginal_kwh"]
+        home_rate_source = (f"schedule {bill_info['schedule']} energy + WPCA and tax from the "
+                            f"{bill_info['rate_from_cycle']} bill")
     demand_rate = elec.get("demand_rate_with_tax")
     kryptex_rates = (accounts.get("kryptex:rates") or {}).get("data", {}).get("rates", {})
     vast_earnings = (accounts.get("vast:earnings") or {}).get("data", {})
@@ -846,7 +856,10 @@ def build_fleet(inventory_miners=None, inventory_locations=None) -> dict:
                  | {"fetched_at": a["fetched_at"]}
                  for a in pdu_accounts],
         "pdu_circuits": pdu_circuits,
-        "basement_power": basement_power_total(pdu_accounts, home_rate),
+        "basement_power": basement_power_total(pdu_accounts, home_rate,
+                                               (bill_info or {}).get("all_in_kwh")),
+        "electric_bills": bill_info,
+        "home_rate_source": home_rate_source,
         "fan_control": (accounts.get("fancontrol:basement") or {}).get("data"),
         "alerts": (accounts.get("alerts:active") or {}).get("data"),
         "demand": _demand_block(elec, realtime, demand_rate, tariff_info),
