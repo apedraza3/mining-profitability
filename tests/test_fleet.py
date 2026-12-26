@@ -501,6 +501,71 @@ class RentalRows(unittest.TestCase):
         self.assertAlmostEqual(row["expected_usd_day"], 10000 * 0.002 * 0.95)
 
 
+class MultiWorkerMachine(unittest.TestCase):
+    """A server whose pool workers are named per GPU (inventory alias "box-*") is one row."""
+
+    def _state(self):
+        def w(name, hs, running=True, age=10):
+            return {"machine_key": f"kryptex:qtc:{name}", "source": "kryptex", "name": name,
+                    "algorithm": "qtc", "running": running, "status": "hashing" if running else "offline",
+                    "hashrate_hs": hs, "extra": {}, "fetched_at": iso(age)}
+        return {"sources": [], "machines": [
+            w("box-aaa111", 300.0), w("box-bbb222", 200.0),
+            w("box-old999", 500.0, age=100000),          # stale leftover from an earlier container
+            w("box", 0.0, running=False, age=100000),    # the old single worker name, long offline
+            w("other", 50.0)],
+            "accounts": [
+                {"account_key": "kryptex:rates", "source": "kryptex", "fetched_at": iso(10),
+                 "data": {"rates": {"qtc": {"usd_per_hs_day": 0.01, "price_usd": 1.0}}}},
+                {"account_key": "electricity:rates", "source": "electricity", "fetched_at": iso(10),
+                 "data": {"marginal_energy_rate": 0.1, "demand_rate_with_tax": 16.41}}]}
+
+    def test_workers_merge_into_one_costed_row(self):
+        inv = [{"id": 1, "name": "box", "location_id": "h", "wattage": 850, "status": "active",
+                "aliases": ["box-*"]}]
+        with mock.patch.object(view.store, "read_all", return_value=self._state()):
+            f = view.build_fleet(inv, [{"id": "h", "name": "home"}])
+        rows = {r["name"]: r for r in f["machines"]}
+        self.assertEqual(sorted(rows), ["box", "other"])
+        box = rows["box"]
+        self.assertEqual(box["hashrate_hs"], 500.0)                  # 300 + 200, stale ones left out
+        self.assertAlmostEqual(box["expected_usd_day"], 5.0)
+        self.assertEqual((box["running"], box["watts"], box["in_inventory"]), (True, 850.0, True))
+        self.assertAlmostEqual(box["power_usd_day"], 0.85 * 24 * 0.1)
+        self.assertEqual(len(box["detail"]["kryptex"]["workers"]), 2)
+        self.assertEqual(f["summary"]["rows_missing_cost"], 1)       # only "other" (not in inventory)
+
+    def test_without_the_prefix_alias_nothing_changes(self):
+        inv = [{"id": 1, "name": "box", "location_id": "h", "wattage": 850, "status": "active"}]
+        with mock.patch.object(view.store, "read_all", return_value=self._state()):
+            f = view.build_fleet(inv, [{"id": "h", "name": "home"}])
+        self.assertEqual(len([r for r in f["machines"] if r["name"].startswith("box")]), 4)
+
+
+class DemandRateFromBills(unittest.TestCase):
+    def test_demand_rate_follows_the_rate_table(self):
+        state = {"sources": [], "machines": [], "accounts": [
+            {"account_key": "electricity:rates", "source": "electricity", "fetched_at": iso(10),
+             "data": {"marginal_energy_rate": 0.09908, "demand_rate_with_tax": 16.4105}}]}
+        bill = {"schedule": "C", "rate_from_cycle": "X", "tax": 0.067, "wpca": 0.00379, "marginal_kwh": 0.1}
+
+        class Jan(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime(2027, 1, 2, 18, tzinfo=timezone.utc)
+        with mock.patch.object(view.store, "read_all", return_value=state), \
+                mock.patch.object(view.bills, "summary", return_value=dict(bill)):
+            now = view.build_fleet([], [])["summary"]
+            with mock.patch.object(view, "datetime", Jan):
+                jan = view.build_fleet([], [])["summary"]
+        self.assertAlmostEqual(now["demand_rate_kw_month"], round(15.38 * 1.067, 4))
+        self.assertAlmostEqual(jan["demand_rate_kw_month"], round(16.57 * 1.067, 4))
+        self.assertIn("schedule C demand", now["demand_rate_source"])
+        with mock.patch.object(view.store, "read_all", return_value=state), \
+                mock.patch.object(view.bills, "summary", return_value=None):
+            self.assertEqual(view.build_fleet([], [])["summary"]["demand_rate_kw_month"], 16.4105)
+
+
 class FanControl(unittest.TestCase):
     CFG = {"min": 4, "max": 10, "air_f": (80.0, 95.0), "asic_c": (70.0, 85.0), "gpu_c": (70.0, 83.0),
            "gpu_mem_c": (85.0, 98.0), "gpu_hot_c": (90.0, 105.0),
@@ -577,6 +642,10 @@ class Alerts(unittest.TestCase):
                                                           "hotspot_temps_c": [96, 103]}}]}
         keys = {k for k, _, _ in alerts._problems(fleet, snap)}
         self.assertEqual(keys, {"down:Z11-1", "rental:LINUX_1c62", "source:pdu", "temp:rig58FCFE:hotspot"})
+        fleet["summary"] = {"basement_power": {"missing": ["apc"], "pdus": ["chatsworth"]}}
+        keys = {k for k, _, _ in alerts._problems(fleet, snap)}
+        self.assertIn("pdu:apc", keys)
+        self.assertNotIn("pdu:chatsworth", keys)
 
 
 class Demand(unittest.TestCase):

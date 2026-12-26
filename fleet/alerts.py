@@ -25,7 +25,8 @@ REMIND_S = 6 * 3600
 HISTORY_DB = settings.BASE_DIR / "data" / "history.db"
 
 # Hold times (s) before alerting, by rule
-HOLD = {"down": 600, "temp": 300, "rental": 120, "source": 900, "fan": 300, "demand": 240}
+HOLD = {"down": 600, "temp": 300, "rental": 120, "source": 900, "fan": 300, "demand": 240,
+        "pdu": 600}
 
 # Limits; deliberately above normal operating temps (see the fan controller for the ramps)
 LIMITS = {"gpu_core": 85.0, "gpu_hotspot": 102.0, "gpu_mem": 90.0, "asic": 92.0, "air_f": 100.0}
@@ -79,6 +80,11 @@ def _problems(fleet: dict, snap: dict) -> list[tuple[str, str, str]]:
         if s.get("configured") and s.get("state") in ("error", "stale"):
             out.append((f"source:{s['source']}", "source",
                         f"Data source {s['source']} is {s['state']}: {(s.get('last_error') or '')[:120]}"))
+    # The PDUs carry all of the basement's crypto power. The pdu source only errors when
+    # every PDU fails, so one going quiet needs its own alert.
+    for name in ((fleet.get("summary") or {}).get("basement_power") or {}).get("missing") or []:
+        out.append((f"pdu:{name}", "pdu", f"PDU {name} is not reading (off the network, or SNMP is off). "
+                                          "The basement power total is missing its circuits."))
     dm = (fleet.get("summary") or {}).get("demand") or {}
     if dm.get("status") in ("close", "over") and dm.get("minutes_into_hour", 0) >= 10:
         out.append(("demand:hour", "demand",

@@ -67,6 +67,28 @@ def _best_per_source(members: list[dict], intervals: dict) -> list[dict]:
     return list(best.values())
 
 
+def _merge_workers(members: list[dict], intervals: dict, name: str) -> list[dict]:
+    """One machine reporting as several pool workers (inventory alias "prefix*"): per
+    source, add up the fresh, running workers on the same coin into one member. A source
+    with no fresh running worker is left for _best_per_source. Everything gets the
+    inventory name so the row, alerts and PDU circuits use one name."""
+    out, by_source = [], {}
+    for m in members:
+        by_source.setdefault(m["source"], []).append(m)
+    for source, group in by_source.items():
+        live = [m for m in group if m.get("running") is True and m.get("hashrate_hs")
+                and (_age_s(m.get("fetched_at")) or 1e12) <= 3 * intervals.get(source, 300)]
+        if live:
+            best = max(live, key=lambda m: m["hashrate_hs"])
+            live = [m for m in live if m.get("algorithm") == best.get("algorithm")]
+            out.append({**best, "name": name, "hashrate_hs": sum(m["hashrate_hs"] for m in live),
+                        "extra": {**(best.get("extra") or {}), "workers": [
+                            {"name": m["name"], "hashrate_hs": m["hashrate_hs"]} for m in live]}})
+        else:
+            out.extend({**m, "name": name} for m in group)
+    return out
+
+
 def _age_s(iso: str | None) -> float | None:
     if not iso:
         return None
@@ -104,14 +126,19 @@ def _inventory_index(inventory_miners, inventory_locations):
     index = {}
     for m in inventory_miners or []:
         loc = locations.get(m.get("location_id"), {})
-        entry = {**m, "_location": loc}
+        entry = {**m, "_location": loc, "_prefixes": []}
         index[norm(m.get("name"))] = entry
         if m.get("powerpool_worker_key"):
             index[norm(m["powerpool_worker_key"])] = entry
         # Other names the same machine reports under (e.g. its Clore server name when the
-        # rig switches between mining and renting)
+        # rig switches between mining and renting). "atp-v100-*" is a prefix: one machine
+        # whose pool workers are named per GPU/container (the names change on restart).
         for alias in m.get("aliases") or []:
-            index[norm(alias)] = entry
+            if str(alias).endswith("*"):
+                if norm(alias):
+                    entry["_prefixes"].append(norm(alias))
+            else:
+                index[norm(alias)] = entry
     return index
 
 
@@ -128,6 +155,9 @@ def _match_inventory(index: dict, name: str):
         return None
     if key in index:
         return index[key]
+    for entry in index.values():
+        if any(key.startswith(p) for p in entry.get("_prefixes") or []):
+            return entry
     for inv_key, entry in index.items():
         shorter, longer = sorted([key, inv_key], key=len)
         if shorter and len(shorter) / len(longer) >= 0.7 and shorter in longer:
@@ -627,6 +657,18 @@ def build_fleet(inventory_miners=None, inventory_locations=None) -> dict:
         home_rate_source = (f"schedule {bill_info['schedule']} energy + WPCA and tax from the "
                             f"{bill_info['rate_from_cycle']} bill")
     demand_rate = elec.get("demand_rate_with_tax")
+    demand_rate_source = "electricity dashboard settings" if demand_rate else None
+    if bill_info and bill_info.get("tax") is not None:
+        # Same idea as the energy rate: today's schedule price (so new prices start on
+        # their effective date) + the tax printed on the newest itemised bill. Schedules
+        # without an any-hour demand charge keep the dashboard's figure.
+        d_any = tariff.rates_for(bill_info["schedule"], datetime.now(timezone.utc))[1].get("d_any")
+        if d_any:
+            if demand_rate:
+                bill_info["dashboard_demand_kw"] = demand_rate
+            demand_rate = round(d_any * (1 + bill_info["tax"]), 4)
+            demand_rate_source = (f"schedule {bill_info['schedule']} demand + tax from the "
+                                  f"{bill_info['rate_from_cycle']} bill")
     kryptex_rates = (accounts.get("kryptex:rates") or {}).get("data", {}).get("rates", {})
     vast_earnings = (accounts.get("vast:earnings") or {}).get("data", {})
     clore_usd = (accounts.get("clore:wallets") or {}).get("data", {}).get("clore_usd")
@@ -637,6 +679,10 @@ def build_fleet(inventory_miners=None, inventory_locations=None) -> dict:
     groups: dict[str, list[dict]] = {}
     for m in data["machines"]:
         key = (f"{m['source']}:{m['name']}" if m["source"] in RENTAL_SOURCES else norm(m["name"]))
+        if m["source"] not in RENTAL_SOURCES:
+            owner = _match_inventory(inventory, m["name"])
+            if owner and owner.get("_prefixes"):
+                key = "inv:" + norm(owner.get("name"))
         groups.setdefault(key, []).append(m)
 
     rows = []
@@ -644,6 +690,9 @@ def build_fleet(inventory_miners=None, inventory_locations=None) -> dict:
         # One row per source. A source can report the same name twice (e.g. a Kryptex worker
         # left on an old coin after the rig switched coins): keep the fresh, working one, so a
         # stale leftover can't hide the live worker and raise a false "down" alert.
+        if key.startswith("inv:"):
+            members = _merge_workers(members, intervals,
+                                     _match_inventory(inventory, members[0]["name"]).get("name"))
         members = _best_per_source(members, intervals)
         by_source = {m["source"]: m for m in members}
         device = next((by_source[s] for s in DEVICE_PRIORITY if s in by_source), None)
@@ -860,6 +909,7 @@ def build_fleet(inventory_miners=None, inventory_locations=None) -> dict:
                                                (bill_info or {}).get("all_in_kwh")),
         "electric_bills": bill_info,
         "home_rate_source": home_rate_source,
+        "demand_rate_source": demand_rate_source,
         "fan_control": (accounts.get("fancontrol:basement") or {}).get("data"),
         "alerts": (accounts.get("alerts:active") or {}).get("data"),
         "demand": _demand_block(elec, realtime, demand_rate, tariff_info),

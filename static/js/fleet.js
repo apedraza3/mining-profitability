@@ -93,7 +93,8 @@
                 drift > 0.02 ? 'warn' : '');
         }
         card('Demand share', money(sm.demand_usd_day) + '/day',
-            sm.demand_rate_kw_month ? '$' + sm.demand_rate_kw_month.toFixed(2) + '/kW-month' : '');
+            sm.demand_rate_kw_month ? '$' + sm.demand_rate_kw_month.toFixed(2) + '/kW-month' +
+                (sm.demand_rate_source ? ' (' + sm.demand_rate_source + ')' : '') : '');
         var net = sm.net_loaded_usd_day;
         card('Net incl. demand', money(net) + '/day',
             'before demand ' + money(sm.net_marginal_usd_day) +
