@@ -116,6 +116,16 @@
             card(hp.non_mining_w ? 'Crypto sub-panel, measured' : 'Home mining, measured',
                 kw(hp.measured_w), sub, cls);
         }
+        var bp = sm.basement_power;
+        if (bp && bp.total_w !== null && bp.total_w !== undefined) {
+            card('Basement crypto power', (bp.total_w / 1000).toFixed(2) + (bp.unit === 'VA' ? ' kVA' : ' kW'),
+                'all ' + bp.pdus.length + ' PDUs' +
+                (bp.usd_day !== null && bp.usd_day !== undefined ? ' · ≈ ' + money(bp.usd_day) + '/day at home rate' : '') +
+                (bp.missing.length ? ' · MISSING ' + bp.missing.join(', ') + ' (partial total)' : ''),
+                bp.missing.length ? 'warn' : '');
+        } else if (bp && bp.missing && bp.missing.length) {
+            card('Basement crypto power', 'no reading', 'PDUs not reading: ' + bp.missing.join(', '), 'warn');
+        }
         (sm.pdus || []).forEach(function (p) {
             if (p.error) {
                 card('PDU ' + p.name, 'no reading', p.host + ': ' + p.error, 'warn');

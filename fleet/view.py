@@ -277,6 +277,30 @@ def pdu_circuit_readings(pdu_accounts) -> dict:
     return out
 
 
+def basement_power_total(pdu_accounts, home_rate=None) -> dict | None:
+    """Whole basement crypto power = sum of every PDU's total (the owner: the PDUs carry the
+    entire crypto business). PDUs with an error or a stale reading are listed as missing,
+    so a partial sum is never shown as the whole."""
+    if not pdu_accounts:
+        return None
+    total, counted, missing, va = 0.0, [], [], False
+    for a in pdu_accounts:
+        d = a.get("data") or {}
+        name = d.get("name") or a.get("account_key", "").split(":", 1)[-1]
+        age = _age_s(a.get("fetched_at"))
+        if d.get("error") or d.get("total_w") is None or age is None or age > PDU_MAX_AGE_S:
+            missing.append(name)
+            continue
+        total += float(d["total_w"])
+        counted.append(name)
+        va = va or "VA" in (d.get("power_kind") or "")
+    out = {"total_w": round(total) if counted else None, "unit": "VA" if va else "W",
+           "pdus": counted, "missing": missing, "usd_day": None}
+    if counted and home_rate:
+        out["usd_day"] = round(total / 1000 * 24 * home_rate, 2)
+    return out
+
+
 def emporia_circuit_readings(realtime) -> dict:
     """{"emporia:<circuit name>": reading} for Emporia branch CTs inside the sub-panel
     (channel 0 is the sub-panel mains, which the reconciliation already uses)."""
@@ -822,6 +846,7 @@ def build_fleet(inventory_miners=None, inventory_locations=None) -> dict:
                  | {"fetched_at": a["fetched_at"]}
                  for a in pdu_accounts],
         "pdu_circuits": pdu_circuits,
+        "basement_power": basement_power_total(pdu_accounts, home_rate),
         "fan_control": (accounts.get("fancontrol:basement") or {}).get("data"),
         "alerts": (accounts.get("alerts:active") or {}).get("data"),
         "demand": _demand_block(elec, realtime, demand_rate, tariff_info),

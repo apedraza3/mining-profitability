@@ -342,6 +342,25 @@ class Reconcile(unittest.TestCase):
                          [("C6 cooling", 900, True), ("Server", 1600, False)])
 
 
+class BasementPower(unittest.TestCase):
+    def test_sums_all_pdus_and_flags_missing(self):
+        now = datetime.now(timezone.utc).isoformat()
+        old = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+        accts = [
+            {"account_key": "pdu:apc", "fetched_at": now, "data": {"name": "apc", "total_w": 3410, "power_kind": "active (W)"}},
+            {"account_key": "pdu:chatsworth", "fetched_at": now, "data": {"name": "chatsworth", "total_w": 3867, "power_kind": "apparent (VA)"}},
+            {"account_key": "pdu:apc7811", "fetched_at": now, "data": {"name": "apc7811", "total_w": 2655, "power_kind": "apparent (VA)"}},
+        ]
+        r = view.basement_power_total(accts, home_rate=0.10)
+        self.assertEqual((r["total_w"], r["unit"], r["missing"]), (9932, "VA", []))
+        self.assertAlmostEqual(r["usd_day"], round(9.932 * 24 * 0.10, 2))
+        accts[2]["fetched_at"] = old
+        accts[1]["data"] = {"name": "chatsworth", "error": "timeout"}
+        r = view.basement_power_total(accts)
+        self.assertEqual((r["total_w"], r["pdus"], r["missing"]), (3410, ["apc"], ["chatsworth", "apc7811"]))
+        self.assertIsNone(view.basement_power_total([]))
+
+
 class PduCircuits(unittest.TestCase):
     def test_readings_and_split(self):
         accounts = [{"fetched_at": iso(30), "data": {
