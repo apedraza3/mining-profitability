@@ -18,13 +18,15 @@ Expected revenue for a worker = hashrate / net_hashrate x daily_emission x (1 - 
 import logging
 from datetime import datetime, timezone
 
-from fleet import settings
+from fleet import settings, store
 from fleet.adapters.base import Adapter
 
 logger = logging.getLogger(__name__)
 
 API = "https://pool.kryptex.com"
 # Prefer the 30-minute average (responsive but not one share's noise), then longer windows
+# A coin's rate that could not be refreshed is kept this long before income goes blank
+KEEP_RATE_S = 24 * 3600
 HASHRATE_KEYS = ("avg_hashrate_30m", "avg_hashrate_3h", "avg_hashrate_24h", "hashrate")
 
 
@@ -54,6 +56,24 @@ def usd_per_hs_day(pool_info: dict, coin_info: dict, price_usd: float | None) ->
         return None
     fee = pool_info.get("fee") or 0
     return float(emission) / float(net) * (1 - float(fee)) * float(price_usd)
+
+
+def keep_last_good(rates: dict, previous: dict, coins: set, now: datetime | None = None) -> dict:
+    """One failed price or network call must not blank a coin's income: carry the last good
+    rate forward (marked "kept") for up to KEEP_RATE_S."""
+    now = now or datetime.now(timezone.utc)
+    out = dict(rates)
+    for coin, old in previous.items():
+        if coin in out or coin not in coins or not isinstance(old, dict) or not old.get("usd_per_hs_day"):
+            continue
+        as_of = old.get("as_of") or now.replace(microsecond=0).isoformat()
+        try:
+            age = (now - datetime.fromisoformat(as_of)).total_seconds()
+        except ValueError:
+            continue
+        if age <= KEEP_RATE_S:
+            out[coin] = {**old, "as_of": as_of, "kept": True}
+    return out
 
 
 class KryptexAdapter(Adapter):
@@ -117,7 +137,7 @@ class KryptexAdapter(Adapter):
             if coin not in rates:
                 rate = self._coin_rate(coin)
                 if rate:
-                    rates[coin] = rate
+                    rates[coin] = {**rate, "as_of": store.utcnow()}
             accounts[f"kryptex:{coin}:{address[-6:]}"] = {
                 "coin": coin,
                 # 403 for krx account ids; present only for raw wallet addresses
@@ -125,5 +145,7 @@ class KryptexAdapter(Adapter):
                 "daily_rewards": self._best_effort(
                     f"{API}/{coin}/api/v1/miner/reward-chart/{address}") or [],
             }
-        accounts["kryptex:rates"] = {"rates": rates}
+        accounts["kryptex:rates"] = {"rates": keep_last_good(
+            rates, (store.read_account("kryptex:rates") or {}).get("rates") or {},
+            {c.lower() for c, _ in settings.KRYPTEX_WALLETS})}
         return {"machines": machines, "accounts": accounts}

@@ -11,6 +11,7 @@ channel configured the alerts still show on Fleet Now ("alerts:active").
 """
 
 import logging
+import re
 import sqlite3
 import time
 
@@ -26,12 +27,17 @@ HISTORY_DB = settings.BASE_DIR / "data" / "history.db"
 
 # Hold times (s) before alerting, by rule
 HOLD = {"down": 600, "temp": 300, "rental": 120, "source": 900, "fan": 300, "demand": 240,
-        "pdu": 600}
+        "pdu": 600, "pool": 1800}  # pool: its hashrate is a 30-minute average, so wait that long
 
 # Limits; deliberately above normal operating temps (see the fan controller for the ramps)
 LIMITS = {"gpu_core": 85.0, "gpu_hotspot": 102.0, "gpu_mem": 90.0, "asic": 92.0, "air_f": 100.0}
 
-_state: dict[str, dict] = {}   # key -> {"since", "sent_at", "message"}
+_state: dict[str, dict] = {}   # key -> {"since", "sent_at", "message"}; times are time.time()
+_loaded = False
+# Saved after every pass ("alerts:state"), so a restart (every deploy) neither re-sends an
+# ongoing problem as new nor loses the "resolved" for one that cleared meanwhile. A copy
+# older than this is ignored: after a long stop, start clean.
+STATE_MAX_AGE_S = 6 * 3600
 
 
 def _problems(fleet: dict, snap: dict) -> list[tuple[str, str, str]]:
@@ -43,6 +49,11 @@ def _problems(fleet: dict, snap: dict) -> list[tuple[str, str, str]]:
             continue
         if r.get("sources") == ["inventory"]:
             continue  # no live source by design (e.g. CircleHash)
+        if r.get("pool_mismatch"):
+            out.append((f"pool:{r['name']}", "pool",
+                        f"{r['name']}: {r.get('status')}. The pool is crediting "
+                        f"{(r.get('pool_share') or 0):.0%} of what the miner reports, so that part "
+                        "earns nothing: check the pool address and worker name on the miner."))
         if r.get("running") is False:
             out.append((f"down:{r['name']}", "down", f"{r['name']} is not running ({r.get('status')})"))
         elif r.get("stale_sources") and set(r["stale_sources"]) >= set(r.get("sources") or []):
@@ -119,8 +130,13 @@ def send(text: str, chans: list[dict]) -> list[str]:
             elif c.get("channel") == "discord" and c.get("webhook_url"):
                 requests.post(c["webhook_url"], timeout=10, json={"content": text}).raise_for_status()
         except Exception as e:  # report but never raise: alerts must not stop polling
-            errors.append(f"{c.get('channel')}: {str(e)[:120]}")
+            errors.append(f"{c.get('channel')}: {scrub(str(e))[:120]}")
     return errors
+
+
+def scrub(text: str) -> str:
+    """Error text without web addresses: a webhook URL or bot token in it is a password."""
+    return re.sub(r"https?://\S+", "[address hidden]", text or "")
 
 
 def evaluate(problems, now, state, hold=HOLD, remind_s=REMIND_S):
@@ -143,11 +159,28 @@ def evaluate(problems, now, state, hold=HOLD, remind_s=REMIND_S):
     return messages, active
 
 
+def load_state(now: float):
+    global _loaded
+    if _loaded:
+        return
+    _loaded = True
+    try:
+        saved = store.read_account("alerts:state") or {}
+        if now - float(saved.get("saved_at") or 0) <= STATE_MAX_AGE_S:
+            _state.update({k: v for k, v in (saved.get("state") or {}).items()
+                           if isinstance(v, dict) and "since" in v})
+    except Exception as e:  # a bad saved copy must never stop alerting
+        logger.warning("Could not load saved alert state: %s", e)
+
+
 def tick(fleet: dict | None = None):
     from fleet.history import _build_with_inventory
     fleet = fleet or _build_with_inventory()
     snap = store.read_all()
-    messages, active = evaluate(_problems(fleet, snap), time.monotonic(), _state)
+    now = time.time()
+    load_state(now)
+    messages, active = evaluate(_problems(fleet, snap), now, _state)
+    store.upsert_account("alerts:state", "alerts", {"saved_at": now, "state": _state})
     chans = channels()
     errors = send("Fleet Now\n" + "\n".join(messages), chans) if messages and chans else []
     store.upsert_account("alerts:active", "alerts", {

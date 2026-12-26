@@ -28,6 +28,15 @@ KRYPTEX_COIN_ALGO = {"btc": "sha256", "ltc": "scrypt", "doge": "scrypt", "kas": 
 DAYS_PER_MONTH = 30.4
 # Inventory "lifecycle": machines the owner has parked on purpose. Off is expected, so no
 # down/rental alerts and no "assumed off" warning; they stay on record for the books.
+# A row no source has refreshed for this long, and that matches nothing in the inventory, is a
+# leftover (an old worker or server name): it is left out of the page.
+GHOST_AFTER_S = 7 * 86400
+# A machine whose every source has been quiet this long is "unknown", not "running": its
+# last-known income stops counting until data comes back.
+LOST_AFTER_S = 3600
+# The pool should credit about what the miner says it is hashing. Below this share
+# (held 30 minutes by the alert) something is sending the work elsewhere.
+POOL_SHARE_MIN = 0.5
 PARKED_LIFECYCLES = {"offline": "intentionally offline", "for_sale": "for sale",
                      "sold": "sold", "retired": "retired"}
 
@@ -638,6 +647,63 @@ def _demand_block(elec, realtime, demand_rate, tariff_info=None):
     return best
 
 
+def _quality_flags(rows):
+    """Plain yes/no and one-word answers to "how far can this figure be trusted", so other
+    programs (the home assistant) need not parse the wording of watts_quality/expected_basis.
+
+    watts_measured: the watts come from a meter (a PDU circuit), not a nameplate or a guess.
+    income_quality: actual (paid out) | pool (pool-side hashrate x today's pay rate) |
+                    rental price (the renter's price, before any idle gaps) |
+                    estimate (a typed-in price or rated hashrate) | None (no income figure).
+    """
+    for r in rows:
+        r["watts_measured"] = str(r.get("watts_quality") or "").startswith("measured")
+        basis = str(r.get("expected_basis") or "")
+        if r.get("expected_usd_day") is None:
+            r["income_quality"] = None
+        elif basis.startswith("Vast earnings"):
+            r["income_quality"] = "actual"
+        elif basis.startswith("ESTIMATE"):
+            r["income_quality"] = "estimate"
+        elif basis.startswith("Clore"):
+            r["income_quality"] = "rental price"
+        else:
+            r["income_quality"] = "pool"
+
+
+# The short feed for other programs (GET /api/fleet/brief). These names are a contract:
+# add fields freely, but never rename or remove one without telling its readers.
+BRIEF_MACHINE_FIELDS = (
+    "name", "kind", "location", "model", "running", "status", "parked", "algorithm",
+    "watts", "watts_quality", "watts_measured", "rate_kwh",
+    "expected_usd_day", "income_quality", "power_usd_day", "demand_usd_day", "overhead_usd_day",
+    "net_marginal_usd_day", "net_loaded_usd_day", "net_incl_overhead_usd_day",
+    "pool_mismatch", "pool_share", "stale_sources")
+BRIEF_SUMMARY_FIELDS = (
+    "machines", "running", "not_running", "unknown", "expected_usd_day", "power_usd_day",
+    "demand_usd_day", "net_marginal_usd_day", "net_loaded_usd_day", "rows_missing_cost",
+    "home_rate_kwh", "home_rate_source", "demand_rate_kw_month", "demand_rate_source", "btc_usd")
+
+
+def brief(fleet: dict) -> dict:
+    """build_fleet() cut down to what a reader of the numbers needs (about a tenth the size)."""
+    sm = fleet.get("summary") or {}
+    bp = sm.get("basement_power") or {}
+    alerts_now = (sm.get("alerts") or {}).get("active") or []
+    return {
+        "generated_at": fleet.get("generated_at"),
+        "machines": [{k: r.get(k) for k in BRIEF_MACHINE_FIELDS} for r in fleet.get("machines") or []],
+        "summary": {
+            **{k: sm.get(k) for k in BRIEF_SUMMARY_FIELDS},
+            "basement_power": {k: bp.get(k) for k in ("total_w", "unit", "missing", "usd_day",
+                                                      "all_in_usd_day")} if bp else None,
+            "alerts": [a.get("message") for a in alerts_now if a.get("alerted")],
+            "sources_failing": [s["source"] for s in fleet.get("sources") or []
+                                if s.get("configured") and s.get("state") in ("error", "stale")],
+        },
+    }
+
+
 def build_fleet(inventory_miners=None, inventory_locations=None) -> dict:
     data = store.read_all()
     intervals = _intervals()
@@ -647,7 +713,8 @@ def build_fleet(inventory_miners=None, inventory_locations=None) -> dict:
     prices = payrates.get("prices", {})
     btc_usd = prices.get("BTC")
     elec = (accounts.get("electricity:rates") or {}).get("data", {})
-    home_rate = elec.get("marginal_energy_rate")
+    # A rate of 0 means the dashboard had none: unknown, never "power is free"
+    home_rate = elec.get("marginal_energy_rate") or None
     home_rate_source = "electricity dashboard settings" if home_rate else None
     bill_info = bills.summary(bills.load(bills.BILLS_PATH), settings.CORE_SCHEDULE)
     if bill_info and bill_info.get("marginal_kwh"):
@@ -656,7 +723,7 @@ def build_fleet(inventory_miners=None, inventory_locations=None) -> dict:
         home_rate = bill_info["marginal_kwh"]
         home_rate_source = (f"schedule {bill_info['schedule']} energy + WPCA and tax from the "
                             f"{bill_info['rate_from_cycle']} bill")
-    demand_rate = elec.get("demand_rate_with_tax")
+    demand_rate = elec.get("demand_rate_with_tax") or None
     demand_rate_source = "electricity dashboard settings" if demand_rate else None
     if bill_info and bill_info.get("tax") is not None:
         # Same idea as the energy rate: today's schedule price (so new prices start on
@@ -674,13 +741,16 @@ def build_fleet(inventory_miners=None, inventory_locations=None) -> dict:
     clore_usd = (accounts.get("clore:wallets") or {}).get("data", {}).get("clore_usd")
     inventory =_inventory_index(inventory_miners, inventory_locations)
     matched_inventory_ids = set()
+    healthy_sources = {s["source"] for s in source_health(data["sources"]) if s["state"] == "ok"}
 
     # Group rows from different sources that describe the same machine (by name)
     groups: dict[str, list[dict]] = {}
     for m in data["machines"]:
         key = (f"{m['source']}:{m['name']}" if m["source"] in RENTAL_SOURCES else norm(m["name"]))
+        owner = _match_inventory(inventory, m["name"])
+        if owner is None and (_age_s(m.get("fetched_at")) or 0) > GHOST_AFTER_S:
+            continue  # leftover name nobody reports any more
         if m["source"] not in RENTAL_SOURCES:
-            owner = _match_inventory(inventory, m["name"])
             if owner and owner.get("_prefixes"):
                 key = "inv:" + norm(owner.get("name"))
         groups.setdefault(key, []).append(m)
@@ -707,6 +777,9 @@ def build_fleet(inventory_miners=None, inventory_locations=None) -> dict:
             age = _age_s(m.get("fetched_at"))
             if age is None or age > 3 * intervals.get(m["source"], 300):
                 stale.append(m["source"])
+        quiet_s = min((a for a in (_age_s(m.get("fetched_at")) for m in members) if a is not None),
+                      default=None)
+        lost = len(stale) == len(members) and quiet_s is not None and quiet_s > LOST_AFTER_S
 
         running = device.get("running") if device and device.get("running") is not None else (
             pool.get("running") if pool else None)
@@ -716,6 +789,10 @@ def build_fleet(inventory_miners=None, inventory_locations=None) -> dict:
             status = (device or pool).get("status") or "unknown"
         else:
             status = "running" if running else ((device or pool).get("status") or "not running")
+        lost_running = lost and running is True
+        if lost_running:
+            running = None
+            status = f"no data for {quiet_s / 3600:.0f} h"
 
         algorithm = None
         kryptex_coin = None
@@ -729,8 +806,36 @@ def build_fleet(inventory_miners=None, inventory_locations=None) -> dict:
 
         # Pool-side hashrate is what actually earns; device hashrate is shown alongside
         hashrate = (pool or {}).get("hashrate_hs")
+        income_from_device = False
         if hashrate is None and device:
             hashrate = device.get("hashrate_hs")
+            income_from_device = pool is None and bool(hashrate)
+        # A miner can hash happily at the wrong pool, or under a wrong worker name: the miner
+        # reports hashrate while our pool sees none (its worker is idle, or has dropped off
+        # the pool's list while the pool itself answers fine). That earns nothing here.
+        device_hashing = (device is not None and device["source"] not in RENTAL_SOURCES
+                          and device["source"] not in stale and device.get("running") is True
+                          and (device.get("hashrate_hs") or 0) > 0)
+        pool_fresh = pool is not None and pool["source"] not in stale
+        # Share of the miner's own hashrate that the pool is crediting (both in H/s)
+        # The pool's "now" figure is a short window and swings by half from minute to minute
+        # (seen on the L9s), so the steadier average counts too when the pool gives one.
+        pool_extra = (pool or {}).get("extra") or {}
+        pool_seen = max((pool or {}).get("hashrate_hs") or 0, pool_extra.get("hashrate_avg_hs") or 0,
+                        pool_extra.get("avg_hashrate_24h_hs") or 0)
+        pool_share = pool_seen / device["hashrate_hs"] if device_hashing and pool_fresh else None
+        pool_mismatch = bool(device_hashing and pool is not None and (
+            (pool_fresh and (pool.get("running") is not True or pool_share < POOL_SHARE_MIN))
+            or (not pool_fresh and pool["source"] in healthy_sources)))
+        if pool_mismatch and pool_fresh and pool.get("running") is True:
+            # Part of the hashrate is going elsewhere (a fail-over pool, a bad board the
+            # miner still counts): income stays at what the pool really credits.
+            status = f"hashing, but the pool sees only {pool_share:.0%}"
+        elif pool_mismatch:
+            hashrate = 0.0
+            status = "hashing, but the pool sees nothing"
+        if lost_running:
+            hashrate = None
 
         location = (device or {}).get("location") or (inv or {}).get("_location", {}).get("name")
         if device and device["source"] in RENTAL_SOURCES + ("foreman",):
@@ -755,7 +860,13 @@ def build_fleet(inventory_miners=None, inventory_locations=None) -> dict:
         expected_basis = None
         rate_info = rates.get(algorithm or "")
         kx_rate = kryptex_rates.get(kryptex_coin or "")
-        if device and device["source"] == "clore":
+        if lost_running:
+            expected_basis = (f"No data from {', '.join(sorted(by_source))} for "
+                              f"{quiet_s / 3600:.0f} h: income not counted until it reports again")
+        elif pool_mismatch and not hashrate:
+            expected_basis = ("The miner reports hashrate but the pool sees none from this worker: "
+                              "check the pool address and worker name on the miner")
+        elif device and device["source"] == "clore":
             prices_by_ccy = (device.get("extra") or {}).get("rented_price_by_currency") or {}
             usd_price = next((v for k, v in prices_by_ccy.items() if k.upper().startswith("USD")), None)
             btc_price = next((v for k, v in prices_by_ccy.items() if "bitcoin" in k.lower() or k.upper() == "BTC"), None)
@@ -805,6 +916,9 @@ def build_fleet(inventory_miners=None, inventory_locations=None) -> dict:
         elif hashrate and rate_info and btc_usd:
             expected_usd = hashrate * rate_info["btc_per_hs_day"] * btc_usd
             expected_basis = f"PowerPool pay rate ({rate_info['units']}) x pool hashrate"
+            if income_from_device:
+                expected_basis = ("ESTIMATE from the miner's own hashrate (no pool worker by this "
+                                  f"name): PowerPool pay rate ({rate_info['units']}) x miner hashrate")
 
         power_usd = watts / 1000 * 24 * rate if watts is not None and rate is not None else None
         demand_usd = (watts / 1000 * demand_rate / DAYS_PER_MONTH
@@ -837,6 +951,8 @@ def build_fleet(inventory_miners=None, inventory_locations=None) -> dict:
             "algorithm": algorithm,
             "hashrate_hs": hashrate,
             "device_hashrate_hs": (device or {}).get("hashrate_hs"),
+            "pool_mismatch": pool_mismatch,
+            "pool_share": round(pool_share, 2) if pool_share is not None else None,
             "watts": watts,
             "watts_quality": watts_quality,
             "rate_kwh": rate,
@@ -877,6 +993,7 @@ def build_fleet(inventory_miners=None, inventory_locations=None) -> dict:
                                       home_rate, demand_rate)
     home_power = reconcile_home_power(rows, realtime, home_rate, demand_rate, overheads, readings)
     support = ("unattributed", "overhead", "non_mining")
+    _quality_flags(rows)
     rows.sort(key=lambda r: (r["location"] or "zzz", r["kind"] in support, r["name"].lower()))
     machine_rows = [r for r in rows if r["kind"] not in support]
 
@@ -925,7 +1042,7 @@ def build_fleet(inventory_miners=None, inventory_locations=None) -> dict:
     for a in data["accounts"]:
         if (a["account_key"] in ("powerpool:payrates", "electricity:rates", "electricity:realtime",
                                  "kryptex:rates", "climate:basement", "fancontrol:basement",
-                                 "alerts:active")
+                                 "alerts:active", "alerts:state")
                 or a["account_key"].startswith(("gputemps:", "pdu:"))):
             continue
         d = a["data"]

@@ -77,11 +77,31 @@ def peaks(hours) -> dict:
     return {"any": top(hours), "onpeak": top([h for h in hours if is_onpeak(h[0])])}
 
 
+def rate_shares(code, hours, period_start, hours_in_period) -> list[tuple[str, dict, float]]:
+    """[(effective date, rates, share of the period's hours)] for a billing period. A period
+    that crosses a price change (the Dec-Jan cycle) is priced part at the old rates and part
+    at the new, by hours, the way the bill prorates it. It goes by the period's own calendar
+    hours, not by which hours happened to be measured (the meter history has gaps)."""
+    n = int(round(hours_in_period or 0)) or len(hours)
+    if n <= 0:
+        effective, r = rates_for(code, period_start)
+        return [(effective, r, 1.0)]
+    first, last = rates_for(code, period_start), rates_for(code, period_start + timedelta(hours=n - 1))
+    if first[0] == last[0]:  # the usual case: one set of prices for the whole period
+        return [(first[0], first[1], 1.0)]
+    counts: dict[str, list] = {}
+    for i in range(n):
+        effective, r = rates_for(code, period_start + timedelta(hours=i))
+        counts.setdefault(effective, [r, 0])[1] += 1
+    return [(eff, r, c / n) for eff, (r, c) in sorted(counts.items())]
+
+
 def plan_bill(code, hours, period_start, hours_in_period, wpca, tax, peak_floor_kw=None) -> dict:
     """Projected bill for the whole period on one plan. Energy is scaled up from the hours
     measured; peaks are the ones set so far (they can only grow). peak_floor_kw raises the
     any-hour peak to a value seen by another meter (e.g. before our history starts)."""
-    effective, r = rates_for(code, period_start)
+    shares = rate_shares(code, hours, period_start, hours_in_period)
+    effective = " + ".join(eff for eff, _, _ in shares)
     scale = hours_in_period / len(hours) if hours else 0
     on_kwh = max(sum(k for t, k in hours if is_onpeak(t)), 0) * scale
     all_kwh = max(sum(k for _, k in hours), 0) * scale
@@ -89,14 +109,19 @@ def plan_bill(code, hours, period_start, hours_in_period, wpca, tax, peak_floor_
     pk = peaks(hours)
     p_any = max((pk["any"] or {}).get("kw") or 0, peak_floor_kw or 0)
     p_on = (pk["onpeak"] or {}).get("kw") or 0
-    if "energy_on" in r:
-        energy = on_kwh * r["energy_on"] + off_kwh * r["energy_off"]
-    else:
-        energy = all_kwh * r["energy"]
-    demand = p_any * r.get("d_any", 0) + p_on * r.get("d_on", 0)
+    base = energy = demand = 0.0
+    for _, r, share in shares:
+        base += share * r["base"]
+        if "energy_on" in r:
+            energy += share * (on_kwh * r["energy_on"] + off_kwh * r["energy_off"])
+        else:
+            energy += share * all_kwh * r["energy"]
+        demand += share * (p_any * r.get("d_any", 0) + p_on * r.get("d_on", 0))
     wpca_usd = all_kwh * wpca
-    total = (r["base"] + energy + demand + wpca_usd) * (1 + tax)
+    total = (base + energy + demand + wpca_usd) * (1 + tax)
     return {"code": code, "label": SCHEDULES[code]["label"], "rates_effective": effective,
+            "rate_shares": ([[eff, round(share, 3)] for eff, _, share in shares]
+                            if len(shares) > 1 else None),
             "month_usd": round(total, 2), "energy_usd": round(energy * (1 + tax), 2),
             "demand_usd": round(demand * (1 + tax), 2), "kwh": round(all_kwh),
             "note": SCHEDULES[code].get("note")}

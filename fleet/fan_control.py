@@ -30,6 +30,8 @@ from fleet.view import _age_s, norm
 
 logger = logging.getLogger(__name__)
 
+# A temperature reading nobody has refreshed for this long belongs to a rig that is gone
+GONE_AFTER_S = 7 * 86400
 _state = {"last_change": 0.0, "lower_since": None}
 _shadow_state: dict = {}
 
@@ -60,6 +62,10 @@ def collect_inputs(snapshot: dict, cfg: dict) -> list[dict]:
                     "unit": "°F", "demand": ramp(d.get("temp_f"), *cfg["air_f"]),
                     "stale": age is None or age > cfg["stale_s"]})
     excluded = {norm(n) for n in cfg["exclude"]}
+    # Machines some source saw working within the last hour (a pool worker "atp-v100-ab12cd"
+    # counts for the rig "atp-v100")
+    working = [norm(m["name"]) for m in snapshot.get("machines", [])
+               if m.get("running") is True and (_age_s(m.get("fetched_at")) or 1e12) <= 3600]
     for key, acct in accounts.items():
         if not key.startswith("gputemps:"):
             continue
@@ -68,13 +74,19 @@ def collect_inputs(snapshot: dict, cfg: dict) -> list[dict]:
             continue
         temps = [t for t in d.get("temps_c") or [] if isinstance(t, (int, float))]
         age = _age_s(acct.get("fetched_at"))
+        if age is not None and age > GONE_AFTER_S:
+            continue
+        # A rig that is working but whose temperatures can't be read might be hot:
+        # "unreadable" stops the fans from slowing down until it reads again.
+        blind = bool(norm(d.get("name") or "")) and any(w.startswith(norm(d["name"])) for w in working)
         if not temps:  # read failed: show it as stale rather than silently dropping the rig
             out.append({"name": d.get("name"), "kind": "gpu", "value": None, "unit": "°C",
-                        "demand": None, "stale": True})
+                        "demand": None, "stale": True, "unreadable": blind})
             continue
         stale = age is None or age > cfg["stale_s"] or bool(d.get("error"))
         out.append({"name": d.get("name"), "kind": "gpu", "value": max(temps), "unit": "°C",
-                    "demand": ramp(max(temps), *cfg["gpu_c"]), "stale": stale})
+                    "demand": ramp(max(temps), *cfg["gpu_c"]), "stale": stale,
+                    "unreadable": stale and blind})
         mem = [t for t in d.get("mem_temps_c") or [] if isinstance(t, (int, float)) and t > 0]
         if mem:  # memory (HBM/GDDR) has its own limit
             out.append({"name": f"{d.get('name')} memory", "kind": "gpu_mem", "value": max(mem),
@@ -88,9 +100,10 @@ def collect_inputs(snapshot: dict, cfg: dict) -> list[dict]:
             continue
         age = _age_s(m.get("fetched_at"))
         stale = age is None or age > cfg["stale_s"]
-        gpu_temps = (m.get("extra") or {}).get("gpu_temps_c")
+        gpu_temps = [t for t in (m.get("extra") or {}).get("gpu_temps_c") or []
+                     if isinstance(t, (int, float))]
         if gpu_temps:
-            hottest = max(t for t in gpu_temps if isinstance(t, (int, float)))
+            hottest = max(gpu_temps)
             out.append({"name": m["name"], "kind": "gpu", "value": hottest, "unit": "°C",
                         "demand": ramp(hottest, *cfg["gpu_c"]), "stale": stale})
         elif m["source"] == "lan" and m.get("temp_max") is not None and m.get("running") is not False:
@@ -114,6 +127,10 @@ def decide(inputs, current, cfg, now, state):
     if want == current:
         state["lower_since"] = None
         return current, driver, "steady"
+    blind = sorted({str(i["name"]) for i in inputs if i.get("unreadable")})
+    if blind:  # never cool less while a working rig can't be read
+        state["lower_since"] = None
+        return current, driver, f"can't read {', '.join(blind)}: holding speed"
     # Lower: wait until demand has stayed lower for the hold time, then one step down
     if state.get("lower_since") is None:
         state["lower_since"] = now

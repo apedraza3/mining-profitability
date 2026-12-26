@@ -1026,3 +1026,190 @@ class FanShadow(unittest.TestCase):
         self.assertEqual(self.run_law([96.0], start=2)["target"], 7)
         r = self.run_law([66.0] * 30, air_fresh=False, start=2)
         self.assertEqual((r["target"], r["reason"]), (5, "all sensors stale: fallback 5"))
+
+
+class ReviewFixes(unittest.TestCase):
+    """2026-12-26 code review, items 6 and 8 to 14."""
+
+    RATES = {"account_key": "powerpool:payrates", "source": "powerpool", "fetched_at": iso(10),
+             "data": {"rates": {"equihash": {"btc_per_hs_day": 1e-9, "units": "BTC/GSol/s"}},
+                      "prices": {"BTC": 50000.0}}}
+    OK = [{"source": "powerpool", "configured": 1, "consecutive_failures": 0, "last_success": iso(10)},
+          {"source": "lan", "configured": 1, "consecutive_failures": 0, "last_success": iso(10)}]
+
+    def lan(self, age=10):
+        return {"machine_key": "lan:Z9", "source": "lan", "name": "Z9", "kind": "asic", "location": "home",
+                "running": True, "status": "hashing", "hashrate_hs": 100000.0, "watts": 1000.0,
+                "extra": {}, "fetched_at": iso(age)}
+
+    def pool(self, hs=95000.0, age=10):
+        return {"machine_key": "powerpool:Z9:equihash", "source": "powerpool", "name": "Z9", "kind": "asic",
+                "algorithm": "equihash", "running": hs > 0, "status": "hashing" if hs else "no hashrate",
+                "hashrate_hs": hs, "extra": {}, "fetched_at": iso(age)}
+
+    def build(self, machines, sources=None, inv=None):
+        state = {"sources": self.OK if sources is None else sources, "accounts": [self.RATES],
+                 "machines": machines}
+        with mock.patch.object(view.store, "read_all", return_value=state), \
+                mock.patch.object(view.bills, "summary", return_value=None):
+            return view.build_fleet(inv or [], [{"id": "h", "name": "home"}])
+
+    # 6: wrong pool
+    def test_healthy_miner_earns_from_pool_hashrate(self):
+        row = self.build([self.lan(), self.pool()])["machines"][0]
+        self.assertFalse(row["pool_mismatch"])
+        self.assertAlmostEqual(row["expected_usd_day"], 95000 * 1e-9 * 50000)
+        self.assertEqual(row["income_quality"], "pool")
+
+    def test_miner_hashing_but_pool_sees_nothing(self):
+        f = self.build([self.lan(), self.pool(hs=0.0)])
+        row = f["machines"][0]
+        self.assertTrue(row["pool_mismatch"])
+        self.assertEqual(row["status"], "hashing, but the pool sees nothing")
+        self.assertIsNone(row["expected_usd_day"])
+        self.assertIn("pool:Z9", {k for k, _, _ in alerts._problems(f, {"machines": [], "accounts": []})})
+
+    def test_pool_crediting_under_half_is_flagged_and_income_is_what_the_pool_sees(self):
+        row = self.build([self.lan(), self.pool(hs=40000.0)])["machines"][0]
+        self.assertTrue(row["pool_mismatch"])
+        self.assertEqual(row["status"], "hashing, but the pool sees only 40%")
+        self.assertAlmostEqual(row["expected_usd_day"], 40000 * 1e-9 * 50000)
+        self.assertFalse(self.build([self.lan(), self.pool(hs=60000.0)])["machines"][0]["pool_mismatch"])
+        dip = {**self.pool(hs=40000.0), "extra": {"hashrate_avg_hs": 96000.0}}   # a short dip, average fine
+        self.assertFalse(self.build([self.lan(), dip])["machines"][0]["pool_mismatch"])
+
+    def test_worker_dropped_off_a_healthy_pool_is_a_mismatch_but_a_pool_outage_is_not(self):
+        gone = [self.lan(), self.pool(age=7200)]
+        self.assertTrue(self.build(gone)["machines"][0]["pool_mismatch"])
+        down = [{"source": "powerpool", "configured": 1, "consecutive_failures": 3, "last_success": iso(7200)}]
+        self.assertFalse(self.build(gone, down)["machines"][0]["pool_mismatch"])
+
+    def test_no_pool_worker_at_all_is_labelled_an_estimate(self):
+        inv = [{"id": 1, "name": "Z9", "algorithm": "equihash", "location_id": "h", "status": "active"}]
+        row = self.build([self.lan()], inv=inv)["machines"][0]
+        self.assertEqual(row["income_quality"], "estimate")
+        self.assertTrue(row["expected_basis"].startswith("ESTIMATE"))
+        self.assertFalse(row["pool_mismatch"])
+
+    # 8: dead readings
+    def test_leftover_name_is_dropped_but_inventory_machines_stay(self):
+        old = self.pool(age=8 * 86400)
+        self.assertEqual(self.build([old])["machines"], [])
+        inv = [{"id": 1, "name": "Z9", "location_id": "h", "status": "active"}]
+        self.assertEqual([r["name"] for r in self.build([old], inv=inv)["machines"]], ["Z9"])
+
+    def test_running_machine_with_no_data_for_hours_is_unknown_and_earns_nothing(self):
+        f = self.build([self.pool(age=3 * 3600)], sources=[])
+        row = f["machines"][0]
+        self.assertIsNone(row["running"])
+        self.assertEqual(row["status"], "no data for 3 h")
+        self.assertIsNone(row["expected_usd_day"])
+        self.assertIsNone(f["summary"]["expected_usd_day"])
+        self.assertIn("down:Z9", {k for k, _, _ in alerts._problems(f, {"machines": [], "accounts": []})})
+        short = self.build([self.pool(age=1200)], sources=[])["machines"][0]   # a short gap still counts
+        self.assertTrue(short["running"])
+        self.assertIsNotNone(short["expected_usd_day"])
+
+    # 9: Kryptex
+    def test_kryptex_keeps_last_good_rate_for_a_day(self):
+        now = datetime(2026, 12, 26, 12, tzinfo=timezone.utc)
+        good = {"usd_per_hs_day": 1e-9, "price_usd": 2.0, "as_of": "2026-12-26T06:00:00+00:00"}
+        kept = kryptex.keep_last_good({}, {"qtc": good}, {"qtc"}, now)
+        self.assertEqual((kept["qtc"]["usd_per_hs_day"], kept["qtc"]["kept"]), (1e-9, True))
+        old = {**good, "as_of": "2026-12-25T06:00:00+00:00"}
+        self.assertEqual(kryptex.keep_last_good({}, {"qtc": old}, {"qtc"}, now), {})
+        fresh = {"qtc": {"usd_per_hs_day": 2e-9}}
+        self.assertEqual(kryptex.keep_last_good(fresh, {"qtc": good}, {"qtc"}, now), fresh)
+        self.assertEqual(kryptex.keep_last_good({}, {"prl": good}, {"qtc"}, now), {})  # coin no longer mined
+
+    # 10: fans
+    def test_fans_hold_while_a_working_rig_cannot_be_read(self):
+        def snap(running):
+            return {"machines": [{"name": "atp-v100-ab12cd", "source": "kryptex", "location": None,
+                                  "running": running, "temp_max": None, "extra": {}, "fetched_at": iso(10)}],
+                    "accounts": [
+                {"account_key": "climate:basement", "fetched_at": iso(10), "data": {"temp_f": 70.0}},
+                {"account_key": "gputemps:atp-v100", "fetched_at": iso(10),
+                 "data": {"name": "atp-v100", "error": "timeout"}},
+                {"account_key": "gputemps:gone", "fetched_at": iso(9 * 86400),
+                 "data": {"name": "gone", "temps_c": [99]}}]}
+        cfg = FanControl.CFG
+        inputs = fan_control.collect_inputs(snap(True), cfg)
+        self.assertNotIn("gone", {i["name"] for i in inputs})
+        st = {"lower_since": None}
+        for t in (0, 700, 1400):
+            target, _, reason = fan_control.decide(inputs, 8, cfg, t, st)
+            self.assertEqual(target, 8)
+        self.assertIn("can't read atp-v100", reason)
+        off = fan_control.collect_inputs(snap(False), cfg)       # rig is off: nothing to protect
+        st = {"lower_since": None}
+        fan_control.decide(off, 8, cfg, 0, st)
+        self.assertEqual(fan_control.decide(off, 8, cfg, 700, st)[0], 7)
+
+    def test_fan_inputs_survive_a_malformed_temperature_list(self):
+        snap = {"accounts": [], "machines": [{"name": "rigx", "source": "kryptex", "location": "home",
+                                              "running": True, "temp_max": None,
+                                              "extra": {"gpu_temps_c": [None, "n/a"]}, "fetched_at": iso(10)}]}
+        self.assertEqual(fan_control.collect_inputs(snap, FanControl.CFG), [])
+
+    # 11 and 13: alerts
+    def test_alert_state_survives_a_restart(self):
+        store.init_db()
+        down = {"machines": [{"name": "Z9", "kind": "asic", "running": False, "status": "dead",
+                              "sources": ["lan"], "stale_sources": []}]}
+        with mock.patch.object(alerts, "_state", {}), mock.patch.object(alerts, "_loaded", False), \
+                mock.patch.object(alerts, "channels", return_value=[]):
+            alerts.tick(down)
+            since = alerts._state["down:Z9"]["since"]
+        with mock.patch.object(alerts, "_state", {}), mock.patch.object(alerts, "_loaded", False), \
+                mock.patch.object(alerts, "channels", return_value=[]):
+            alerts.tick(down)                                    # "restarted": memory is empty
+            self.assertEqual(alerts._state["down:Z9"]["since"], since)
+
+    def test_send_errors_never_carry_the_webhook_address(self):
+        err = alerts.scrub("404 Client Error: Not Found for url: https://example.invalid/hook/made-up-key")
+        self.assertNotIn("made-up-key", err)
+        self.assertIn("404", err)
+
+    # 12: a bill period across a price change
+    def test_period_across_jan_1_is_prorated_by_hours(self):
+        start = datetime(2026, 12, 2, 7, tzinfo=timezone.utc)           # Dec 2 00:00 Denver
+        hours = [(start + timedelta(hours=i), 10.0) for i in range(100)]
+        n = 34 * 24                                                      # Dec 2 to Jan 5
+        bill = tariff.plan_bill("C", hours, start, n, 0, 0)
+        dec = 30 * 24 / n
+        expect = (dec * 20 + (1 - dec) * 21.55 + 10 * n * (dec * 0.08907 + (1 - dec) * 0.09597)
+                  + 10 * (dec * 15.38 + (1 - dec) * 16.57))
+        self.assertAlmostEqual(bill["month_usd"], expect, places=1)
+        self.assertEqual([e for e, _ in bill["rate_shares"]], ["2026-01-01", "2027-01-01"])
+        one = tariff.plan_bill("C", hours, start, 24 * 20, 0, 0)        # ends before Jan 1
+        self.assertIsNone(one["rate_shares"])
+        self.assertEqual(one["rates_effective"], "2026-01-01")
+
+    # 14 and the short feed
+    def test_zero_dashboard_rate_means_unknown_not_free(self):
+        state = {"sources": [], "machines": [self.lan()], "accounts": [self.RATES, {
+            "account_key": "electricity:rates", "source": "electricity", "fetched_at": iso(10),
+            "data": {"marginal_energy_rate": 0.0, "demand_rate_with_tax": 0.0}}]}
+        with mock.patch.object(view.store, "read_all", return_value=state), \
+                mock.patch.object(view.bills, "summary", return_value=None):
+            f = view.build_fleet([{"id": 1, "name": "Z9", "location_id": "h", "status": "active"}],
+                                 [{"id": "h", "name": "home"}])
+        self.assertIsNone(f["machines"][0]["power_usd_day"])
+        self.assertIsNone(f["summary"]["home_rate_kwh"])
+
+    def test_brief_feed_keeps_its_field_names(self):
+        full = self.build([self.lan(), self.pool()])
+        self.assertNotIn("alerts:state", [a["account"] for a in full["accounts"]])
+        b = view.brief(full)
+        self.assertEqual(set(b), {"generated_at", "machines", "summary"})
+        m = b["machines"][0]
+        for k in ("name", "kind", "location", "running", "status", "watts", "watts_quality", "watts_measured",
+                  "expected_usd_day", "income_quality", "power_usd_day", "net_marginal_usd_day",
+                  "net_loaded_usd_day", "net_incl_overhead_usd_day", "rate_kwh", "pool_mismatch"):
+            self.assertIn(k, m)
+        self.assertNotIn("detail", m)
+        self.assertEqual(b["summary"]["alerts"], [])
+        row = machine("Z15", 1450, "measured (PDU apc7811:Bank 2, VA)")
+        view._quality_flags([row])
+        self.assertTrue(row["watts_measured"])

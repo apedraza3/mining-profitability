@@ -252,6 +252,16 @@ def fleet_api():
     return jsonify(build_fleet(inventory_mgr.get_all_miners(), inventory_mgr.get_all_locations()))
 
 
+@app.route("/api/fleet/brief", methods=["GET"])
+@login_required
+def fleet_brief_api():
+    """The short, stable feed for other programs (the home assistant): each machine's
+    status, watts, income, costs and how far each figure can be trusted, plus the totals.
+    Field names are listed in fleet/view.py (BRIEF_*) and are not renamed."""
+    from fleet.view import brief, build_fleet
+    return jsonify(brief(build_fleet(inventory_mgr.get_all_miners(), inventory_mgr.get_all_locations())))
+
+
 @app.route("/api/fleet/history", methods=["GET"])
 @login_required
 def fleet_history_api():

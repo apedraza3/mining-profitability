@@ -44,6 +44,7 @@
     }
 
     function statusClass(r) {
+        if (r.pool_mismatch) return 'st-bad';   // hashing, but earning nothing
         if (r.running === true) return 'st-ok';
         if (r.running === false) return 'st-bad';
         return 'st-unknown';
