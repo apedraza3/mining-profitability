@@ -17,6 +17,11 @@ Vendors, by sysObjectID:
   PeakPower .6 (1/100 kW), Energy .9 (1/10 kWh, resettable). -1 = unsupported.
   Per-bank current at rPDU2BankStatus .26.8.3.1.5 (1/10 A); there is no per-bank watts
   column, so banks are shown as VA (A x phase volts from .26.6.3.1.6).
+- Older APC Rack PDUs with a gen-1 card, e.g. AP7811 (PowerNet-MIB rPDU, no rPDU2 tables):
+  rPDULoadStatusLoad .1.3.6.1.4.1.318.1.1.12.2.3.1.1.2 (1/10 A), bank number at .5
+  (0 = whole PDU). They measure amps only; .12.1.15.0 is the configured nominal line
+  voltage (a setting, not a reading). So their VA uses volts measured by another PDU
+  polled at the same time (same house supply), else that nominal setting.
 """
 
 import logging
@@ -37,6 +42,8 @@ APC = "1.3.6.1.4.1.318"
 APC_RPDU2_STATUS = "1.3.6.1.4.1.318.1.1.26.4.3.1"
 APC_RPDU2_BANK = "1.3.6.1.4.1.318.1.1.26.8.3.1"          # .3 bank number, .5 current 1/10 A
 APC_RPDU2_PHASE_VOLTS = "1.3.6.1.4.1.318.1.1.26.6.3.1.6"  # volts
+APC_RPDU1_LOAD = "1.3.6.1.4.1.318.1.1.12.2.3.1.1"         # .2 load 1/10 A, .5 bank (0 = total)
+APC_RPDU1_NOMINAL_VOLTS = "1.3.6.1.4.1.318.1.1.12.1.15.0"  # configured line voltage, volts
 
 
 def parse_devices(raw: str, default_community: str) -> list[tuple[str, str, str]]:
@@ -93,6 +100,47 @@ def read_chatsworth(host: str, community: str) -> dict:
             "mib": "CPI-UNITY"}
 
 
+def read_apc_gen1(host: str, community: str) -> dict:
+    """Gen-1 rPDU (AP78xx): amps only. volts/VA are filled in by fill_missing_volts()."""
+    load = snmp.walk(host, community, APC_RPDU1_LOAD)
+    nominal = snmp.get(host, community, [APC_RPDU1_NOMINAL_VOLTS]).get(APC_RPDU1_NOMINAL_VOLTS)
+    total_a, branches = None, []
+    for oid, value in sorted(load.items()):
+        if not oid.startswith(f"{APC_RPDU1_LOAD}.2.") or not isinstance(value, int) or value < 0:
+            continue
+        idx = oid.rsplit(".", 1)[-1]
+        number = load.get(f"{APC_RPDU1_LOAD}.5.{idx}")
+        if number == 0:
+            total_a = value / 10
+        else:
+            branches.append({"branch": f"Bank {number if number is not None else idx}",
+                             "amps": value / 10, "volts": None, "va": None})
+    if total_a is None and branches:
+        total_a = sum(b["amps"] for b in branches)
+    return {"total_w": None, "total_amps": total_a, "power_kind": "apparent (VA)",
+            "branches": branches, "mib": "PowerNet rPDU (gen 1)",
+            "nominal_volts": nominal if isinstance(nominal, int) and nominal > 0 else None}
+
+
+def fill_missing_volts(accounts: dict) -> None:
+    """PDUs that measure amps only get VA from volts another PDU measured this poll."""
+    measured = next((b["volts"] for a in accounts.values()
+                     if a.get("mib") != "PowerNet rPDU (gen 1)" for b in a.get("branches") or []
+                     if isinstance(b.get("volts"), (int, float)) and b["volts"] > 0), None)
+    for a in accounts.values():
+        if a.get("mib") != "PowerNet rPDU (gen 1)":
+            continue
+        volts = measured or a.get("nominal_volts")
+        if not volts:
+            continue
+        a["volts_source"] = "measured by another PDU" if measured else "nominal setting on the PDU"
+        for b in a["branches"]:
+            b["volts"] = volts
+            b["va"] = round(b["amps"] * volts)
+        if a.get("total_amps") is not None:
+            a["total_w"] = round(a["total_amps"] * volts)
+
+
 def read_apc(host: str, community: str) -> dict:
     values = snmp.walk(host, community, APC_RPDU2_STATUS)
 
@@ -104,6 +152,8 @@ def read_apc(host: str, community: str) -> dict:
     # Per-bank current (rPDU2BankStatus, 1/10 A) has no watts column, so bank load is
     # reported as VA = A x phase voltage (rPDU2PhaseStatusVoltage, whole volts).
     banks = snmp.walk(host, community, APC_RPDU2_BANK)
+    if not values and not banks:
+        return read_apc_gen1(host, community)
     phase_v = snmp.walk(host, community, APC_RPDU2_PHASE_VOLTS)
     volts = next((v for v in phase_v.values() if isinstance(v, int) and v > 0), None)
     branches = []
@@ -155,6 +205,7 @@ class PduAdapter(Adapter):
                 logger.warning("PDU %s (%s) failed: %s", name, host, e)
                 failures.append(f"{name}: {e}")
                 accounts[f"pdu:{name}"] = {"name": name, "host": host, "error": str(e)[:200]}
+        fill_missing_volts(accounts)
         if failures and len(failures) == len(self.devices):
             raise RuntimeError("; ".join(failures))
         return {"machines": [], "accounts": accounts}

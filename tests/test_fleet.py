@@ -3,6 +3,7 @@
 Stdlib unittest only, so it runs in the app image without extra packages.
 """
 
+import copy
 import os
 import socket
 import tempfile
@@ -225,6 +226,28 @@ class Pdu(unittest.TestCase):
         self.assertEqual(r["peak_w"], 6030)
         self.assertAlmostEqual(r["energy_kwh"], 103245.2)
         self.assertEqual([(b["branch"], b["va"]) for b in r["branches"]], [("Bank 1", 1599), ("Bank 2", 1082)])
+
+    def test_read_apc_gen1_ap7811_borrows_measured_volts(self):
+        load = pdu.APC_RPDU1_LOAD
+        tables = {load: {f"{load}.2.1": 108, f"{load}.2.2": 51, f"{load}.2.3": 60,
+                         f"{load}.5.1": 0, f"{load}.5.2": 1, f"{load}.5.3": 2}}
+        with mock.patch.object(pdu.snmp, "walk", side_effect=lambda h, c, b: tables.get(b, {})), \
+                mock.patch.object(pdu.snmp, "get", return_value={pdu.APC_RPDU1_NOMINAL_VOLTS: 208}):
+            r = pdu.read_apc("x", "public")
+        self.assertEqual(r["mib"], "PowerNet rPDU (gen 1)")
+        self.assertEqual(r["total_amps"], 10.8)
+        self.assertEqual([(b["branch"], b["amps"]) for b in r["branches"]], [("Bank 1", 5.1), ("Bank 2", 6.0)])
+        accounts = {"pdu:apc7811": copy.deepcopy(r),
+                    "pdu:apc": {"mib": "PowerNet rPDU2", "branches": [{"branch": "Bank 1", "volts": 246}]}}
+        pdu.fill_missing_volts(accounts)
+        a = accounts["pdu:apc7811"]
+        self.assertEqual(a["total_w"], round(10.8 * 246))
+        self.assertEqual([b["va"] for b in a["branches"]], [round(5.1 * 246), round(6.0 * 246)])
+        self.assertEqual(a["volts_source"], "measured by another PDU")
+        # Alone, it falls back to its nominal setting
+        alone = {"pdu:apc7811": copy.deepcopy(r)}
+        pdu.fill_missing_volts(alone)
+        self.assertEqual(alone["pdu:apc7811"]["total_w"], round(10.8 * 208))
 
     def test_read_chatsworth_unity_labels_breakers(self):
         cpi = pdu.CPI
