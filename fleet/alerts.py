@@ -27,7 +27,7 @@ HISTORY_DB = settings.BASE_DIR / "data" / "history.db"
 
 # Hold times (s) before alerting, by rule
 HOLD = {"down": 600, "temp": 300, "rental": 120, "source": 900, "fan": 300, "demand": 240,
-        "pdu": 600, "pool": 1800}  # pool: its hashrate is a 30-minute average, so wait that long
+        "pdu": 600, "pool": 1800, "grid": 900}  # pool: its hashrate is a 30-minute average, so wait that long
 
 # Limits; deliberately above normal operating temps (see the fan controller for the ramps)
 LIMITS = {"gpu_core": 85.0, "gpu_hotspot": 102.0, "gpu_mem": 90.0, "asic": 92.0, "air_f": 100.0}
@@ -96,6 +96,13 @@ def _problems(fleet: dict, snap: dict) -> list[tuple[str, str, str]]:
     for name in ((fleet.get("summary") or {}).get("basement_power") or {}).get("missing") or []:
         out.append((f"pdu:{name}", "pdu", f"PDU {name} is not reading (off the network, or SNMP is off). "
                                           "The basement power total is missing its circuits."))
+    # The grid/solar meter (PVS6) can go quiet while the electricity dashboard keeps
+    # answering with the mining half filled in, so its source stays "ok". Without the grid
+    # reading the bill estimate and the month's demand peak have a hole (a week in Dec 2026).
+    out.extend(_grid_problem(next((a for a in snap.get("accounts", [])
+                                   if a["account_key"] == "electricity:realtime"), None),
+                             any(s.get("source") == "electricity" and s.get("configured")
+                                 for s in fleet.get("sources") or [])))
     dm = (fleet.get("summary") or {}).get("demand") or {}
     if dm.get("status") in ("close", "over") and dm.get("minutes_into_hour", 0) >= 10:
         out.append(("demand:hour", "demand",
@@ -107,6 +114,26 @@ def _problems(fleet: dict, snap: dict) -> list[tuple[str, str, str]]:
     if fan.get("mode") == "on" and fan.get("error"):
         out.append(("fan:write", "fan", f"Fan control can't set the fans: {fan['error'][:120]}"))
     return out
+
+
+GRID_MAX_AGE_S = 600
+
+
+def _grid_problem(realtime: dict | None, configured: bool) -> list[tuple[str, str, str]]:
+    """[("grid:meter", "grid", message)] when there is no fresh grid reading."""
+    from fleet.view import _age_s
+    if not configured:
+        return []
+    d = (realtime or {}).get("data") or {}
+    age = _age_s(d.get("measured_at")) if realtime else None
+    if realtime is None or age is None or age > GRID_MAX_AGE_S:
+        why = "the electricity dashboard has no fresh reading at all"
+    elif not isinstance(d.get("net_grid_w"), (int, float)):
+        why = "the solar and grid meter (PVS6) is not answering; mining power is still read"
+    else:
+        return []
+    return [("grid:meter", "grid", f"No grid reading: {why}. Until it is back, the bill estimate "
+                                   "and this month's demand peak are missing these hours.")]
 
 
 def channels() -> list[dict]:

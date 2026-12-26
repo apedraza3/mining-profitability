@@ -1213,3 +1213,27 @@ class ReviewFixes(unittest.TestCase):
         row = machine("Z15", 1450, "measured (PDU apc7811:Bank 2, VA)")
         view._quality_flags([row])
         self.assertTrue(row["watts_measured"])
+
+
+class GridMeterAlert(unittest.TestCase):
+    def rt(self, net=4000.0, age=30):
+        return {"account_key": "electricity:realtime", "fetched_at": iso(10),
+                "data": {"net_grid_w": net, "crypto_mining_w": 9000.0, "measured_at": iso(age)}}
+
+    def keys(self, realtime, configured=True):
+        fleet = {"machines": [], "sources": [{"source": "electricity", "configured": int(configured), "state": "ok"}]}
+        snap = {"machines": [], "accounts": [realtime] if realtime else []}
+        return {k for k, _, _ in alerts._problems(fleet, snap)}
+
+    def test_fresh_grid_reading_is_quiet(self):
+        self.assertEqual(self.keys(self.rt()), set())
+
+    def test_meter_silent_while_mining_power_still_reads(self):
+        self.assertEqual(self.keys(self.rt(net=None)), {"grid:meter"})
+
+    def test_stale_or_missing_reading(self):
+        self.assertEqual(self.keys(self.rt(age=3600)), {"grid:meter"})
+        self.assertEqual(self.keys(None), {"grid:meter"})
+
+    def test_not_configured_never_alerts(self):
+        self.assertEqual(self.keys(None, configured=False), set())
