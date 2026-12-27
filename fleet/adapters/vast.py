@@ -79,10 +79,15 @@ def gpu_memory_busy(temps: dict | None) -> bool | None:
     return any(u / t > BUSY_MEM_FRACTION for u, t in pairs)
 
 
-def classify_public(listed: bool, busy: bool | None) -> tuple[str, bool | None, bool]:
+def classify_public(listed: bool, busy: bool | None, free_gpus: int | None = None,
+                    total_gpus: int | None = None) -> tuple[str, bool | None, bool]:
     """(status, running, rented) for a machine watched without an API key.
-    Listed = rentable in Vast's public search now. Not listed + VRAM held = a renter has it."""
+    Listed = rentable in Vast's public search now. Not listed + VRAM held = a renter has it.
+    Listed with fewer GPUs on offer than the machine has = the missing ones are rented."""
     if listed:
+        if free_gpus is not None and total_gpus and 0 < free_gpus < total_gpus:
+            return (f"{total_gpus - free_gpus}/{total_gpus} GPUs rented "
+                    "(inferred: the rest are still on the Vast market)"), True, True
         return "listed, not rented", True, False
     if busy:
         return "rented (inferred: off the Vast market, GPU memory in use)", True, True
@@ -98,28 +103,34 @@ class VastAdapter(Adapter):
     def is_configured(self) -> bool:
         return bool(settings.VAST_API_KEY or settings.VAST_PUBLIC_MACHINES)
 
-    def _listed(self, machine_id: int) -> bool:
-        """Public offer search (no key), checked for both verification states."""
+    def _free_gpus(self, machine_id: int) -> int:
+        """GPUs rentable in the public offer search (no key), both verification states.
+        Offers overlap (1, 2 and 4 GPU bundles of the same cards), so count distinct GPU ids."""
+        ids, largest = set(), 0
         for verified in (False, True):
             q = {"machine_id": {"eq": machine_id}, "rentable": {"eq": True},
                  "verified": {"eq": verified}}
             offers = (self.get_json(f"{API}/bundles/", params={"q": json.dumps(q)}) or {}).get("offers")
-            if offers:
-                return True
-        return False
+            for offer in offers or []:
+                ids.update(offer.get("gpu_ids") or [])
+                largest = max(largest, int(offer.get("num_gpus") or 1))
+        return len(ids) or largest
 
     def poll_public(self) -> dict:
         machines = []
         for m in parse_public_machines(settings.VAST_PUBLIC_MACHINES):
-            listed = self._listed(m["id"])
+            free = self._free_gpus(m["id"])
+            listed = free > 0
             busy = gpu_memory_busy(store.read_account(f"gputemps:{m['name']}"))
-            status, running, rented = classify_public(listed, busy)
-            est = m["price_gpu_hr"] * m["gpus"] * 24 if rented and m["price_gpu_hr"] else None
+            status, running, rented = classify_public(listed, busy, free, m["gpus"])
+            rented_count = (m["gpus"] - free if listed else m["gpus"]) if rented else 0
+            est = m["price_gpu_hr"] * rented_count * 24 if rented and m["price_gpu_hr"] else None
             machines.append({
                 "machine_key": f"vast:{m['id']}", "source": self.name, "name": m["name"],
                 "kind": "rental_server", "location": None, "running": running, "status": status,
                 "extra": {"id": m["id"], "listed": listed, "gpu_memory_busy": busy,
                           "price_gpu_hr": m["price_gpu_hr"], "num_gpus": m["gpus"],
+                          "rented_gpus": rented_count,
                           "est_usd_day": est, "mode": "public (no API key)"},
             })
         return {"machines": machines, "accounts": {}}

@@ -904,7 +904,7 @@ def build_fleet(inventory_miners=None, inventory_locations=None) -> dict:
                 x = device.get("extra") or {}
                 expected_usd = est
                 expected_basis = (f"ESTIMATE: listed ${x.get('price_gpu_hr'):.2f}/GPU-hr x "
-                                  f"{x.get('num_gpus')} GPU x 24 h, before Vast's fee; a renter on a "
+                                  f"{x.get('rented_gpus') or x.get('num_gpus')} rented GPU x 24 h, before Vast's fee; a renter on a "
                                   "lower bid pays less. Add a Vast API key for actual earnings")
             else:
                 expected_basis = "no Vast earnings breakdown for this machine yet"

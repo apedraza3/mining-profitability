@@ -967,6 +967,30 @@ class VastPublic(unittest.TestCase):
         self.assertTrue(vast.classify_public(False, True)[2])
         self.assertEqual(vast.classify_public(False, False)[1:], (False, False))
         self.assertIsNone(vast.classify_public(False, None)[1])
+        self.assertEqual(vast.classify_public(True, True, 4, 4)[0], "listed, not rented")
+        partial = vast.classify_public(True, True, 1, 4)
+        self.assertTrue(partial[0].startswith("3/4 GPUs rented"))
+        self.assertEqual(partial[1:], (True, True))
+
+    def test_free_gpus_counts_distinct_cards(self):
+        a = vast.VastAdapter()
+        offers = [{"num_gpus": 1, "gpu_ids": [3]}, {"num_gpus": 2, "gpu_ids": [1, 2]},
+                  {"num_gpus": 4, "gpu_ids": [1, 2, 3, 4]}]
+        with mock.patch.object(a, "get_json", side_effect=[{"offers": offers}, {"offers": []}]):
+            self.assertEqual(a._free_gpus(161892), 4)
+        with mock.patch.object(a, "get_json", side_effect=[{"offers": []}, None]):
+            self.assertEqual(a._free_gpus(161892), 0)
+
+    def test_partly_rented_rig_counts_only_rented_cards(self):
+        a = vast.VastAdapter()
+        with mock.patch.object(vast.settings, "VAST_API_KEY", ""), \
+             mock.patch.object(vast.settings, "VAST_PUBLIC_MACHINES", "atp-gpu03=159562:0.15:4"), \
+             mock.patch.object(a, "_free_gpus", return_value=1), \
+             mock.patch.object(vast.store, "read_account", return_value=None):
+            m = a.poll()["machines"][0]
+        self.assertTrue(m["status"].startswith("3/4 GPUs rented"))
+        self.assertAlmostEqual(m["extra"]["est_usd_day"], 0.15 * 3 * 24)
+        self.assertEqual(m["extra"]["rented_gpus"], 3)
 
     def test_parse_nvidia_memory_columns(self):
         got = gpu_temps.parse_nvidia("0, 47, N/A, 25.26, 90446, 97887\n")
@@ -977,7 +1001,7 @@ class VastPublic(unittest.TestCase):
         a = vast.VastAdapter()
         with mock.patch.object(vast.settings, "VAST_API_KEY", ""), \
              mock.patch.object(vast.settings, "VAST_PUBLIC_MACHINES", "atp-gpu04=158441:1.00:1"), \
-             mock.patch.object(a, "_listed", return_value=listed), \
+             mock.patch.object(a, "_free_gpus", return_value=1 if listed else 0), \
              mock.patch.object(vast.store, "read_account", return_value=temps):
             return a.poll()["machines"][0]
 
