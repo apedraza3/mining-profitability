@@ -154,6 +154,9 @@ def config() -> dict:
     }
 
 
+WRITE_RETRY_S = 300
+
+
 def _set_speed(port: int, speed: int):
     url = f"{settings.HA_URL.rstrip('/')}/api/services/number/set_value"
     resp = requests.post(url, timeout=30, headers={"Authorization": f"Bearer {settings.HA_TOKEN}"},
@@ -191,13 +194,20 @@ def tick():
     wrote, error = [], None
     behind = [p for p in controllable
               if not isinstance(fans[p].get("speed"), (int, float)) or int(round(fans[p]["speed"])) != target]
+    retry_at = _state.setdefault("retry_at", {})
+    now = time.monotonic()
     if cfg["mode"] == "on" and behind:
         for p in behind:
+            if now < retry_at.get(p, 0):
+                error = error or f"port {p}: last write failed, next try in {int(retry_at[p] - now)} s"
+                continue
             try:
                 _set_speed(p, target)
                 wrote.append(p)
+                retry_at.pop(p, None)
             except Exception as e:  # Home Assistant down etc.: that fan keeps its last speed
                 error = str(e)[:200]
+                retry_at[p] = now + WRITE_RETRY_S
                 logger.warning("Fan speed write failed on port %s: %s", p, e)
         if wrote:
             _state["last_change"] = time.monotonic()

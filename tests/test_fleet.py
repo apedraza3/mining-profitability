@@ -591,7 +591,7 @@ class FanControl(unittest.TestCase):
         self.assertEqual(names["atp-gpu01"]["value"], 79)
         self.assertAlmostEqual(names["Hot aisle"]["demand"], 1 / 3)
 
-    def _tick(self, speeds, air_f, failing=()):
+    def _tick(self, speeds, air_f, failing=(), ticks=1):
         snap = self.snapshot(air_f=air_f)
         snap["accounts"][0]["data"]["fans"] = [
             {"port": p, "online": True, "mode": "On", "speed": s} for p, s in speeds.items()]
@@ -609,9 +609,15 @@ class FanControl(unittest.TestCase):
                 mock.patch.object(fan_control, "config", return_value={**self.CFG, "mode": "on"}), \
                 mock.patch.object(fan_control.settings, "HA_TOKEN", "t"), \
                 mock.patch.object(fan_control.settings, "HA_FAN_PORTS", "1:a,2:b"), \
-                mock.patch.dict(fan_control._state, {"lower_since": None}):
-            fan_control.tick()
+                mock.patch.dict(fan_control._state, {"lower_since": None, "retry_at": {}}):
+            for _ in range(ticks):
+                fan_control.tick()
         return calls, saved
+
+    def test_failed_fan_write_waits_before_the_next_try(self):
+        calls, saved = self._tick({1: 4.0, 2: 10.0}, air_f=95.0, failing={1}, ticks=3)
+        self.assertEqual(calls, [(1, 10)])
+        self.assertIn("next try in", saved["error"])
 
     def test_one_fan_failing_does_not_block_the_other(self):
         calls, saved = self._tick({1: 4.0, 2: 4.0}, air_f=95.0, failing={1})
