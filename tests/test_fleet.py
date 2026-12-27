@@ -591,6 +591,39 @@ class FanControl(unittest.TestCase):
         self.assertEqual(names["atp-gpu01"]["value"], 79)
         self.assertAlmostEqual(names["Hot aisle"]["demand"], 1 / 3)
 
+    def _tick(self, speeds, air_f, failing=()):
+        snap = self.snapshot(air_f=air_f)
+        snap["accounts"][0]["data"]["fans"] = [
+            {"port": p, "online": True, "mode": "On", "speed": s} for p, s in speeds.items()]
+        calls, saved = [], {}
+
+        def set_speed(port, speed):
+            calls.append((port, speed))
+            if port in failing:
+                raise TimeoutError("Read timed out")
+
+        with mock.patch.object(fan_control.store, "read_all", return_value=snap), \
+                mock.patch.object(fan_control.store, "upsert_account",
+                                  side_effect=lambda k, s, d: saved.update(d)), \
+                mock.patch.object(fan_control, "_set_speed", side_effect=set_speed), \
+                mock.patch.object(fan_control, "config", return_value={**self.CFG, "mode": "on"}), \
+                mock.patch.object(fan_control.settings, "HA_TOKEN", "t"), \
+                mock.patch.object(fan_control.settings, "HA_FAN_PORTS", "1:a,2:b"), \
+                mock.patch.dict(fan_control._state, {"lower_since": None}):
+            fan_control.tick()
+        return calls, saved
+
+    def test_one_fan_failing_does_not_block_the_other(self):
+        calls, saved = self._tick({1: 4.0, 2: 4.0}, air_f=95.0, failing={1})
+        self.assertEqual(calls, [(1, 10), (2, 10)])
+        self.assertEqual(saved["wrote_ports"], [2])
+        self.assertIn("timed out", saved["error"])
+
+    def test_fan_left_behind_is_brought_to_target(self):
+        calls, saved = self._tick({1: 9.0, 2: 10.0}, air_f=95.0)
+        self.assertEqual(calls, [(1, 10)])
+        self.assertEqual(saved["wrote_ports"], [1])
+
     def test_hottest_input_drives_and_raises_immediately(self):
         st = {"lower_since": None}
         inputs = fan_control.collect_inputs(self.snapshot(air_f=85.0, gpus=[82]), self.CFG)

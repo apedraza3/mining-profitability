@@ -156,7 +156,7 @@ def config() -> dict:
 
 def _set_speed(port: int, speed: int):
     url = f"{settings.HA_URL.rstrip('/')}/api/services/number/set_value"
-    resp = requests.post(url, timeout=10, headers={"Authorization": f"Bearer {settings.HA_TOKEN}"},
+    resp = requests.post(url, timeout=30, headers={"Authorization": f"Bearer {settings.HA_TOKEN}"},
                          json={"entity_id": f"number.{settings.HA_PREFIX}_port_{port}_on_power",
                                "value": speed})
     resp.raise_for_status()
@@ -189,15 +189,18 @@ def tick():
     target, driver, reason = decide(inputs, current, cfg, time.monotonic(), _state)
     target = max(cfg["min"], min(cfg["max"], int(target)))
     wrote, error = [], None
-    if cfg["mode"] == "on" and controllable and target != current:
-        try:
-            for p in controllable:
+    behind = [p for p in controllable
+              if not isinstance(fans[p].get("speed"), (int, float)) or int(round(fans[p]["speed"])) != target]
+    if cfg["mode"] == "on" and behind:
+        for p in behind:
+            try:
                 _set_speed(p, target)
                 wrote.append(p)
+            except Exception as e:  # Home Assistant down etc.: that fan keeps its last speed
+                error = str(e)[:200]
+                logger.warning("Fan speed write failed on port %s: %s", p, e)
+        if wrote:
             _state["last_change"] = time.monotonic()
-        except Exception as e:  # Home Assistant down etc.: the controller keeps its last speed
-            error = str(e)[:200]
-            logger.warning("Fan speed write failed: %s", e)
     store.upsert_account("fancontrol:basement", "fancontrol", {
         "mode": cfg["mode"], "current": current, "target": target, "reason": reason,
         "driver": driver and {k: driver[k] for k in ("name", "kind", "value", "unit", "demand")},
