@@ -731,6 +731,12 @@ class Solar(unittest.TestCase):
 
 
 class History(unittest.TestCase):
+    def test_fan_rule_in_force_is_kept_with_each_reading(self):
+        fleet = {"summary": {"fan_control": {"limits": {"air_f": [74.0, 80.0], "min": 2, "max": 7}}}}
+        self.assertEqual(history.compact(fleet)["fan_limits"],
+                         {"air_start_f": 74.0, "air_full_f": 80.0, "min": 2, "max": 7})
+        self.assertEqual(history.compact({"summary": {}})["fan_limits"], {})
+
     def test_compact_and_store(self):
         store.init_db()
         fleet = {"summary": {"running": 3, "machines": 4, "expected_usd_day": 80.123, "power_usd_day": 50,

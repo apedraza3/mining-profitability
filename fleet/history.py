@@ -17,6 +17,12 @@ def _r(v, nd=2):
     return round(v, nd) if isinstance(v, (int, float)) else None
 
 
+def _fan_limits(limits: dict) -> dict:
+    air = limits.get("air_f") or [None, None]
+    out = {"air_start_f": air[0], "air_full_f": air[1], "min": limits.get("min"), "max": limits.get("max")}
+    return {k: v for k, v in out.items() if isinstance(v, (int, float))}
+
+
 def compact(fleet: dict) -> dict:
     """The few numbers worth charting, from a build_fleet() result."""
     sm = fleet.get("summary") or {}
@@ -61,6 +67,7 @@ def compact(fleet: dict) -> dict:
         "fan_shadow_target": ((sm.get("fan_control") or {}).get("shadow") or {}).get("target"),
         "fan_shadow_room": ((sm.get("fan_control") or {}).get("shadow") or {}).get("u_room"),
         "fan_shadow_reason": ((sm.get("fan_control") or {}).get("shadow") or {}).get("reason"),
+        "fan_limits": _fan_limits((sm.get("fan_control") or {}).get("limits") or {}),
         "temps": {i["name"]: i["value"] for i in (sm.get("fan_control") or {}).get("inputs") or []
                   if i.get("name") and isinstance(i.get("value"), (int, float)) and not i.get("stale")},
     }
