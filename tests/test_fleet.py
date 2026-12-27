@@ -617,7 +617,18 @@ class FanControl(unittest.TestCase):
     def test_failed_fan_write_waits_before_the_next_try(self):
         calls, saved = self._tick({1: 4.0, 2: 10.0}, air_f=95.0, failing={1}, ticks=3)
         self.assertEqual(calls, [(1, 10)])
-        self.assertIn("next try in", saved["error"])
+        self.assertIn("retrying every 5 min", saved["error"])
+
+    def test_fan_stuck_alert_fires_only_after_repeated_failures(self):
+        _, saved = self._tick({1: 4.0, 2: 10.0}, air_f=95.0, failing={1}, ticks=2)
+        snap = {"machines": [], "accounts": [{"account_key": "fancontrol:basement", "data": saved}]}
+        problems = alerts._problems({"machines": [], "sources": [], "summary": {}}, snap)
+        self.assertEqual([k for k, _, _ in problems], ["fan:write"])
+        self.assertIn("speed 10", problems[0][2])
+        st = {}
+        self.assertEqual(alerts.evaluate(problems, 0, st, alerts.HOLD, 3600)[0], [])
+        self.assertEqual(alerts.evaluate(problems, 2 * fan_control.WRITE_RETRY_S, st, alerts.HOLD, 3600)[0], [])
+        self.assertEqual(len(alerts.evaluate(problems, 3 * fan_control.WRITE_RETRY_S, st, alerts.HOLD, 3600)[0]), 1)
 
     def test_one_fan_failing_does_not_block_the_other(self):
         calls, saved = self._tick({1: 4.0, 2: 4.0}, air_f=95.0, failing={1})

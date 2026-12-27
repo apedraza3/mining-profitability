@@ -26,7 +26,7 @@ REMIND_S = 6 * 3600
 HISTORY_DB = settings.BASE_DIR / "data" / "history.db"
 
 # Hold times (s) before alerting, by rule
-HOLD = {"down": 600, "temp": 300, "rental": 120, "source": 900, "fan": 300, "demand": 240,
+HOLD = {"down": 600, "temp": 300, "rental": 120, "source": 900, "fan": 780, "demand": 240,
         "pdu": 600, "pool": 1800, "grid": 900}  # pool: its hashrate is a 30-minute average, so wait that long
 
 # Limits; deliberately above normal operating temps (see the fan controller for the ramps)
@@ -112,7 +112,10 @@ def _problems(fleet: dict, snap: dict) -> list[tuple[str, str, str]]:
                     f"(EV charging, dryer, oven, extra rigs) until the hour ends."))
     fan = accounts.get("fancontrol:basement") or {}
     if fan.get("mode") == "on" and fan.get("error"):
-        out.append(("fan:write", "fan", f"Fan control can't set the fans: {fan['error'][:120]}"))
+        out.append(("fan:write", "fan",
+                    f"Fan control can't set the exhaust fans to speed {fan.get('target')}; they hold their "
+                    f"last speed until this clears. Set them by hand in the AC Infinity app if the "
+                    f"basement gets warm. ({fan['error'][:120]})"))
     return out
 
 

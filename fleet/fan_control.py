@@ -199,7 +199,7 @@ def tick():
     if cfg["mode"] == "on" and behind:
         for p in behind:
             if now < retry_at.get(p, 0):
-                error = error or f"port {p}: last write failed, next try in {int(retry_at[p] - now)} s"
+                error = error or f"port {p}: the last speed change failed, retrying every {WRITE_RETRY_S // 60} min"
                 continue
             try:
                 _set_speed(p, target)
