@@ -369,6 +369,30 @@ def _find_circuit(readings: dict, wanted: str):
     return None, None
 
 
+def _rented_fraction(row) -> float:
+    """Share of a rental row's cards that a renter has: from the card counts when known."""
+    for extra in (row.get("detail") or {}).values():
+        if isinstance(extra, dict) and extra.get("num_gpus") and isinstance(extra.get("rented_gpus"), (int, float)):
+            return max(0.0, min(1.0, extra["rented_gpus"] / extra["num_gpus"]))
+    status = (row.get("status") or "").lower()
+    return 1.0 if "rented" in status and "not rented" not in status else 0.0
+
+
+def _row_share(row, mates) -> float:
+    """How much of one rig's power this row carries when the rig has several rows: the
+    rental row takes the rented cards' share, the mining row the rest."""
+    if len(mates) == 1:
+        return 1.0
+    rental = [m for m in mates if m.get("kind") == "rental_server"]
+    others = [m for m in mates if m.get("kind") != "rental_server"]
+    if not rental or not others:
+        return 1 / len(mates)
+    rented = _rented_fraction(rental[0])
+    if row.get("kind") == "rental_server":
+        return rented / len(rental)
+    return (1 - rented) / len(others)
+
+
 def apply_pdu_circuits(rows, readings, circuits, home_rate, demand_rate) -> list[dict]:
     """Replace nameplate watts with PDU-measured watts for machines on a mapped circuit.
 
@@ -399,11 +423,19 @@ def apply_pdu_circuits(rows, readings, circuits, home_rate, demand_rate) -> list
             entry["state"] = "no running machine"
             entry["unassigned_w"] = round(reading["watts"])
             continue
-        basis = sum(r["watts"] or 0 for r in drawing)
+        # A rig that is both rented and mining has two rows; it still draws its power once.
+        by_machine: dict[str, list] = {}
         for r in drawing:
-            share = (r["watts"] or 0) / basis if basis else 1 / len(drawing)
+            by_machine.setdefault(norm(r["name"]), []).append(r)
+        weights = {n: max(r["watts"] or 0 for r in rs) for n, rs in by_machine.items()}
+        basis = sum(weights.values())
+        for r in drawing:
+            mates = by_machine[norm(r["name"])]
+            share = weights[norm(r["name"])] / basis if basis else 1 / len(by_machine)
+            share *= _row_share(r, mates)
             quality = f"measured (PDU {key}" + (", VA" if reading["unit"] == "VA" else "") + \
-                      (", split by nameplate" if len(drawing) > 1 else "") + ")"
+                      (", split by nameplate" if len(by_machine) > 1 else "") + \
+                      (", shared with this rig's other row by rented cards" if len(mates) > 1 else "") + ")"
             rate = r.get("rate_kwh")
             if rate is None and (r.get("location") or "").lower() == "home":
                 rate = home_rate

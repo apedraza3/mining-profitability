@@ -82,7 +82,8 @@ def gpu_memory_busy(temps: dict | None) -> bool | None:
 def classify_public(listed: bool, busy: bool | None, free_gpus: int | None = None,
                     total_gpus: int | None = None) -> tuple[str, bool | None, bool]:
     """(status, running, rented) for a machine watched without an API key.
-    Listed = rentable in Vast's public search now. Not listed + VRAM held = a renter has it.
+    Listed = rentable in Vast's public search now. Not listed = a renter has every card,
+    whether the cards are busy or still idle.
     Listed with fewer GPUs on offer than the machine has = the missing ones are rented."""
     if listed:
         if free_gpus is not None and total_gpus and 0 < free_gpus < total_gpus:
@@ -92,13 +93,33 @@ def classify_public(listed: bool, busy: bool | None, free_gpus: int | None = Non
     if busy:
         return "rented (inferred: off the Vast market, GPU memory in use)", True, True
     if busy is False:
-        return "off the Vast market and GPU idle (offline or unlisted?)", False, False
+        # The cards answer and nothing runs on them. An unrented rig would be running its
+        # idle job, so a renter holds it and is not using it yet. (A listing that was taken
+        # down while the idle job is stopped looks the same.)
+        return ("rented, cards idle (inferred: off the Vast market and the idle job is not "
+                "running, so a renter holds it)"), True, True
     return "off the Vast market (no GPU data to tell rented from offline)", None, False
+
+
+def steady_free(raw: int, prev_raw: int | None, prev_used: int | None) -> int:
+    """Free-card count to act on. The public search flickers: between two rentals a card
+    shows as free for one reading. More rented cards count at once; fewer rented cards
+    (more free) only when two readings in a row say so."""
+    if prev_used is None or raw <= prev_used:
+        return raw
+    if prev_raw is not None and prev_raw > prev_used:
+        return raw
+    return prev_used
 
 
 class VastAdapter(Adapter):
     name = "vast"
     interval_s = 300
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._free_raw: dict[int, int] = {}
+        self._free_used: dict[int, int] = {}
 
     def is_configured(self) -> bool:
         return bool(settings.VAST_API_KEY or settings.VAST_PUBLIC_MACHINES)
@@ -119,7 +140,9 @@ class VastAdapter(Adapter):
     def poll_public(self) -> dict:
         machines = []
         for m in parse_public_machines(settings.VAST_PUBLIC_MACHINES):
-            free = self._free_gpus(m["id"])
+            raw = self._free_gpus(m["id"])
+            free = steady_free(raw, self._free_raw.get(m["id"]), self._free_used.get(m["id"]))
+            self._free_raw[m["id"]], self._free_used[m["id"]] = raw, free
             listed = free > 0
             busy = gpu_memory_busy(store.read_account(f"gputemps:{m['name']}"))
             status, running, rented = classify_public(listed, busy, free, m["gpus"])

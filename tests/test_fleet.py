@@ -400,6 +400,27 @@ class PduCircuits(unittest.TestCase):
         self.assertEqual(info[1]["state"], "no running machine")
         self.assertEqual(info[1]["unassigned_w"], 1100)
 
+    def _two_row_rig(self, rented_gpus):
+        rental = machine("RigC", 900)
+        rental.update(kind="rental_server", status=f"{rented_gpus}/4 GPUs rented",
+                      detail={"vast": {"num_gpus": 4, "rented_gpus": rented_gpus}})
+        rows = [rental, machine("RigC", 900), machine("RigD", 300)]
+        readings = {"apc:total": {"watts": 2400.0, "unit": "W", "fresh": True}}
+        view.apply_pdu_circuits(rows, readings, {"apc:total": ["RigC", "RigD"]}, 0.1, 16.41)
+        return rows
+
+    def test_rig_with_a_rental_and_a_mining_row_draws_its_power_once(self):
+        rental, mining, other = self._two_row_rig(3)
+        self.assertAlmostEqual(rental["watts"] + mining["watts"], 1800)   # 2400 x 900/1200
+        self.assertAlmostEqual(other["watts"], 600)
+        self.assertAlmostEqual(rental["watts"], 1350)                     # 3 of 4 cards
+        self.assertAlmostEqual(mining["watts"], 450)
+
+    def test_fully_rented_rig_charges_nothing_to_its_mining_row(self):
+        rental, mining, _ = self._two_row_rig(4)
+        self.assertAlmostEqual(rental["watts"], 1800)
+        self.assertEqual(mining["watts"], 0)
+
     def test_stale_reading_not_applied(self):
         accounts = [{"fetched_at": iso(3600), "data": {"name": "apc", "total_w": 2700, "branches": []}}]
         rows = [machine("A", 1000)]
@@ -1029,7 +1050,9 @@ class VastPublic(unittest.TestCase):
         self.assertIsNone(vast.gpu_memory_busy({"temps_c": [50]}))
         self.assertEqual(vast.classify_public(True, True)[:2], ("listed, not rented", True))
         self.assertTrue(vast.classify_public(False, True)[2])
-        self.assertEqual(vast.classify_public(False, False)[1:], (False, False))
+        status, running, rented = vast.classify_public(False, False)
+        self.assertEqual((running, rented), (True, True))
+        self.assertIn("cards idle", status)
         self.assertIsNone(vast.classify_public(False, None)[1])
         self.assertEqual(vast.classify_public(True, True, 4, 4)[0], "listed, not rented")
         partial = vast.classify_public(True, True, 1, 4)
@@ -1068,6 +1091,13 @@ class VastPublic(unittest.TestCase):
              mock.patch.object(a, "_free_gpus", return_value=1 if listed else 0), \
              mock.patch.object(vast.store, "read_account", return_value=temps):
             return a.poll()["machines"][0]
+
+    def test_one_reading_of_a_freed_card_does_not_count(self):
+        self.assertEqual(vast.steady_free(1, None, None), 1)      # first reading
+        self.assertEqual(vast.steady_free(0, 1, 1), 0)            # more rented: at once
+        self.assertEqual(vast.steady_free(4, 0, 0), 0)            # freed once: wait
+        self.assertEqual(vast.steady_free(4, 4, 0), 4)            # freed twice in a row: real
+        self.assertEqual(vast.steady_free(1, 4, 0), 1)
 
     def test_public_poll(self):
         m = self._poll(False, {"mem_used_mib": [90446], "mem_total_mib": [97887]})
