@@ -89,14 +89,14 @@ def classify_public(listed: bool, busy: bool | None, free_gpus: int | None = Non
         if free_gpus is not None and total_gpus and 0 < free_gpus < total_gpus:
             return (f"{total_gpus - free_gpus}/{total_gpus} GPUs rented "
                     "(inferred: the rest are still on the Vast market)"), True, True
-        return "listed, not rented", True, False
+        return "listed and not rented", True, False
     if busy:
         return "rented (inferred: off the Vast market, GPU memory in use)", True, True
     if busy is False:
         # The cards answer and nothing runs on them. An unrented rig would be running its
         # idle job, so a renter holds it and is not using it yet. (A listing that was taken
         # down while the idle job is stopped looks the same.)
-        return ("rented, cards idle (inferred: off the Vast market and the idle job is not "
+        return ("rented with cards idle (inferred: off the Vast market and the idle job is not "
                 "running, so a renter holds it)"), True, True
     return "off the Vast market (no GPU data to tell rented from offline)", None, False
 

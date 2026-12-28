@@ -1048,13 +1048,13 @@ class VastPublic(unittest.TestCase):
         self.assertTrue(vast.gpu_memory_busy({"mem_used_mib": [90446], "mem_total_mib": [97887]}))
         self.assertFalse(vast.gpu_memory_busy({"mem_used_mib": [500], "mem_total_mib": [97887]}))
         self.assertIsNone(vast.gpu_memory_busy({"temps_c": [50]}))
-        self.assertEqual(vast.classify_public(True, True)[:2], ("listed, not rented", True))
+        self.assertEqual(vast.classify_public(True, True)[:2], ("listed and not rented", True))
         self.assertTrue(vast.classify_public(False, True)[2])
         status, running, rented = vast.classify_public(False, False)
         self.assertEqual((running, rented), (True, True))
         self.assertIn("cards idle", status)
         self.assertIsNone(vast.classify_public(False, None)[1])
-        self.assertEqual(vast.classify_public(True, True, 4, 4)[0], "listed, not rented")
+        self.assertEqual(vast.classify_public(True, True, 4, 4)[0], "listed and not rented")
         partial = vast.classify_public(True, True, 1, 4)
         self.assertTrue(partial[0].startswith("3/4 GPUs rented"))
         self.assertEqual(partial[1:], (True, True))
@@ -1092,6 +1092,12 @@ class VastPublic(unittest.TestCase):
              mock.patch.object(vast.store, "read_account", return_value=temps):
             return a.poll()["machines"][0]
 
+    def test_status_before_the_bracket_has_no_comma(self):
+        # Home Assistant joins rigs with ", "; a comma inside one rig's status breaks readers.
+        for args in [(True, True), (True, True, 1, 4), (True, True, 4, 4), (False, True),
+                     (False, False), (False, None)]:
+            self.assertNotIn(",", vast.classify_public(*args)[0].split(" (")[0])
+
     def test_one_reading_of_a_freed_card_does_not_count(self):
         self.assertEqual(vast.steady_free(1, None, None), 1)      # first reading
         self.assertEqual(vast.steady_free(0, 1, 1), 0)            # more rented: at once
@@ -1104,7 +1110,7 @@ class VastPublic(unittest.TestCase):
         self.assertTrue(m["status"].startswith("rented"))
         self.assertEqual(m["extra"]["est_usd_day"], 24.0)
         m = self._poll(True, None)
-        self.assertEqual((m["status"], m["extra"]["est_usd_day"]), ("listed, not rented", None))
+        self.assertEqual((m["status"], m["extra"]["est_usd_day"]), ("listed and not rented", None))
 
 
 class FanShadow(unittest.TestCase):
