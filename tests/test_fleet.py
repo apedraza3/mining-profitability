@@ -421,6 +421,24 @@ class PduCircuits(unittest.TestCase):
         self.assertAlmostEqual(rental["watts"], 1800)
         self.assertEqual(mining["watts"], 0)
 
+    def test_shared_breaker_is_split_by_what_the_cards_draw(self):
+        # An idle rented rig (4 cards at 40 W) shares a breaker with an ASIC rated 1,500 W.
+        accounts = [{"account_key": "gputemps:atp-v100", "fetched_at": iso(30),
+                     "data": {"name": "atp-v100", "power_w": [40, 40, 40, 40]}}]
+        est = view.rig_draw_estimates(accounts, {"atp-v100": 170})
+        self.assertAlmostEqual(est["atpv100"], 160 * 1.06 + 170)
+        rows = [machine("Z11-2", 1500), machine("atp-v100", 850)]
+        readings = {"chatsworth:CB2": {"watts": 1806.0, "unit": "VA", "fresh": True}}
+        view.apply_pdu_circuits(rows, readings, {"chatsworth:CB2": ["Z11-2", "atp-v100"]}, 0.1, 16.41, est)
+        self.assertAlmostEqual(rows[0]["watts"] + rows[1]["watts"], 1806)
+        self.assertAlmostEqual(rows[1]["watts"], 1806 * 339.6 / 1839.6, places=1)
+        self.assertIn("split by card power", rows[0]["watts_quality"])
+
+    def test_old_or_failed_card_readings_fall_back_to_rated_watts(self):
+        stale = [{"account_key": "gputemps:a", "fetched_at": iso(3600), "data": {"name": "a", "power_w": [100]}},
+                 {"account_key": "gputemps:b", "fetched_at": iso(30), "data": {"name": "b", "error": "ssh", "power_w": [100]}}]
+        self.assertEqual(view.rig_draw_estimates(stale), {})
+
     def test_stale_reading_not_applied(self):
         accounts = [{"fetched_at": iso(3600), "data": {"name": "apc", "total_w": 2700, "branches": []}}]
         rows = [machine("A", 1000)]

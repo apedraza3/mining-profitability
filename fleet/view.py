@@ -393,7 +393,32 @@ def _row_share(row, mates) -> float:
     return (1 - rented) / len(others)
 
 
-def apply_pdu_circuits(rows, readings, circuits, home_rate, demand_rate) -> list[dict]:
+# Wall power of a GPU rig from what its cards report: the cards' own watts, the power
+# supply's loss on top, plus the board, CPU, fans and drives.
+CARD_POWER_MAX_AGE_S = 900
+PSU_LOSS_FACTOR = 1.06
+HOST_BASE_W = 160.0
+
+
+def rig_draw_estimates(accounts, host_base_w=None) -> dict[str, float]:
+    """{normalised rig name: estimated wall watts} for rigs whose cards report their power
+    (gputemps:<name>, fresh). host_base_w overrides the board allowance per rig."""
+    base = {norm(k): v for k, v in (host_base_w or {}).items() if isinstance(v, (int, float))}
+    out = {}
+    for a in accounts or []:
+        if not a.get("account_key", "").startswith("gputemps:"):
+            continue
+        d = a.get("data") or {}
+        watts = [w for w in d.get("power_w") or [] if isinstance(w, (int, float))]
+        age = _age_s(a.get("fetched_at"))
+        if d.get("error") or not watts or age is None or age > CARD_POWER_MAX_AGE_S:
+            continue
+        name = norm(d.get("name") or a["account_key"].split(":", 1)[1])
+        out[name] = sum(watts) * PSU_LOSS_FACTOR + base.get(name, HOST_BASE_W)
+    return out
+
+
+def apply_pdu_circuits(rows, readings, circuits, home_rate, demand_rate, draw_estimates=None) -> list[dict]:
     """Replace nameplate watts with PDU-measured watts for machines on a mapped circuit.
 
     ``circuits`` comes from fleet_overheads.json: {"apc:Bank 1": ["Z11-1", "Z11-2"]}.
@@ -427,14 +452,20 @@ def apply_pdu_circuits(rows, readings, circuits, home_rate, demand_rate) -> list
         by_machine: dict[str, list] = {}
         for r in drawing:
             by_machine.setdefault(norm(r["name"]), []).append(r)
-        weights = {n: max(r["watts"] or 0 for r in rs) for n, rs in by_machine.items()}
+        # A rig whose cards report their power is weighed by that (it follows the real
+        # load, e.g. rented but idle); the others by their rated watts.
+        estimates = draw_estimates or {}
+        weights = {n: estimates.get(n) or max(r["watts"] or 0 for r in rs)
+                   for n, rs in by_machine.items()}
+        by_cards = any(n in estimates for n in by_machine)
         basis = sum(weights.values())
         for r in drawing:
             mates = by_machine[norm(r["name"])]
             share = weights[norm(r["name"])] / basis if basis else 1 / len(by_machine)
             share *= _row_share(r, mates)
             quality = f"measured (PDU {key}" + (", VA" if reading["unit"] == "VA" else "") + \
-                      (", split by nameplate" if len(by_machine) > 1 else "") + \
+                      ((", split by card power" if by_cards else ", split by nameplate")
+                       if len(by_machine) > 1 else "") + \
                       (", shared with this rig's other row by rented cards" if len(mates) > 1 else "") + ")"
             rate = r.get("rate_kwh")
             if rate is None and (r.get("location") or "").lower() == "home":
@@ -1022,7 +1053,8 @@ def build_fleet(inventory_miners=None, inventory_locations=None) -> dict:
     readings = pdu_circuit_readings(pdu_accounts)
     readings.update(emporia_circuit_readings(realtime))
     pdu_circuits = apply_pdu_circuits(rows, readings, overheads.get("pdu_circuits"),
-                                      home_rate, demand_rate)
+                                      home_rate, demand_rate,
+                                      rig_draw_estimates(data["accounts"], overheads.get("host_base_w")))
     home_power = reconcile_home_power(rows, realtime, home_rate, demand_rate, overheads, readings)
     support = ("unattributed", "overhead", "non_mining")
     _quality_flags(rows)
