@@ -159,6 +159,8 @@ def summarize(current, hours_rows, period_start_iso, hours_in_period, wpca, tax,
     else:
         local = now.astimezone(TZ)
         start = local.replace(day=1, hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+    this_hour = now.astimezone(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    hours = [h for h in hours if h[0] < this_hour]   # an unfinished hour can't set a peak
     if not hours:
         return None
     hours_in_period = hours_in_period or 24 * 30

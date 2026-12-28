@@ -857,6 +857,14 @@ class Tariff(unittest.TestCase):
         self.assertEqual(info["schedule"], "C")
         self.assertEqual(info["plans"][0]["code"], info["cheapest"])
 
+    def test_unfinished_hour_cannot_set_the_peak(self):
+        start = datetime.fromisoformat(self.START).replace(tzinfo=timezone.utc)
+        rows = self.hours(72, bump={71: 17.0, 40: 14.6})
+        info = tariff.summarize("C", rows, self.START, 720, 0, 0, now=start + timedelta(hours=71, minutes=5))
+        self.assertEqual(info["peaks"]["any"]["kw"], 14.6)
+        info = tariff.summarize("C", rows, self.START, 720, 0, 0, now=start + timedelta(hours=72))
+        self.assertEqual(info["peaks"]["any"]["kw"], 17.0)
+
     def test_projection_and_floor_peak(self):
         # 72 of 720 hours seen -> energy x10; an earlier 16 kW peak from the dashboard is honoured
         info = tariff.summarize("C", self.hours(72, kw=10.0), self.START, 720, 0, 0, peak_floor_kw=16.0,
