@@ -995,6 +995,10 @@ def build_fleet(inventory_miners=None, inventory_locations=None) -> dict:
                 and ((device.get("extra") or {}).get("visibility") or "").lower() == "hidden"):
             # Hidden on Clore = taken off the market on purpose (e.g. the rig moved to Vast)
             parked = "hidden on Clore"
+        if (not parked and device and device["source"] == "clore" and running is not True
+                and "clore" in healthy_sources
+                and (_age_s(device.get("fetched_at")) or 0) > LOST_AFTER_S):
+            parked = "no longer listed on Clore"
         if parked and running is not True:
             status = f"off ({parked})"
 

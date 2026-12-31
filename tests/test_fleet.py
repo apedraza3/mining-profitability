@@ -1011,6 +1011,35 @@ class Parked(unittest.TestCase):
         self.assertEqual(row["parked"], "hidden on Clore")
         self.assertEqual(alerts._problems(f, {"machines": [], "accounts": []}), [])
 
+    def test_server_clore_stopped_listing_is_parked_not_alerted(self):
+        state = {"sources": [{"source": "clore", "configured": 1, "last_success": iso(10),
+                              "last_attempt": iso(10), "last_error": None, "consecutive_failures": 0}],
+                 "accounts": [], "machines": [
+            {"machine_key": "clore:z", "source": "clore", "name": "LINUX_gone", "kind": "rental_server",
+             "location": "clore", "running": False, "status": "offline", "extra": {},
+             "fetched_at": iso(13 * 3600)}]}
+        inv = [{"id": 4, "name": "rig-c", "aliases": ["LINUX_gone"], "location_id": "h",
+                "wattage": 1000, "status": "active"}]
+        with mock.patch.object(view.store, "read_all", return_value=state):
+            f = view.build_fleet(inv, [{"id": "h", "name": "home"}])
+        row = f["machines"][0]
+        self.assertEqual(row["parked"], "no longer listed on Clore")
+        self.assertEqual(alerts._problems(f, {"machines": [], "accounts": []}), [])
+
+    def test_clore_server_offline_while_still_listed_alerts(self):
+        state = {"sources": [{"source": "clore", "configured": 1, "last_success": iso(10),
+                              "last_attempt": iso(10), "last_error": None, "consecutive_failures": 0}],
+                 "accounts": [], "machines": [
+            {"machine_key": "clore:w", "source": "clore", "name": "LINUX_live", "kind": "rental_server",
+             "location": "clore", "running": False, "status": "offline", "extra": {},
+             "fetched_at": iso(10)}]}
+        inv = [{"id": 5, "name": "rig-x", "aliases": ["LINUX_live"], "location_id": "h",
+                "wattage": 1000, "status": "active"}]
+        with mock.patch.object(view.store, "read_all", return_value=state):
+            f = view.build_fleet(inv, [{"id": "h", "name": "home"}])
+        self.assertIsNone(f["machines"][0]["parked"])
+        self.assertTrue(alerts._problems(f, {"machines": [], "accounts": []}))
+
     def test_stale_worker_on_old_coin_does_not_hide_live_worker(self):
         # Same worker name on two Kryptex coins: an old PRL entry (stale, zero) and the live QTC one
         state = {"sources": [], "accounts": [], "machines": [
