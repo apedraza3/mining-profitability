@@ -921,6 +921,25 @@ def power_optimize():
     })
 
 
+def _fetch_zec_stats(req):
+    """Zcash difficulty and block height: Blockchair first, then ZecBlock (no key needed)."""
+    sources = (
+        ("Blockchair", "https://api.blockchair.com/zcash/stats"),
+        ("ZecBlock", "https://api.zecblock.com/v1/network/blockchain-info"),
+    )
+    for name, url in sources:
+        try:
+            resp = req.get(url, timeout=10)
+            if resp.ok:
+                data = resp.json().get("data") or {}
+                if data.get("difficulty") and data.get("blocks"):
+                    return {"difficulty": data["difficulty"], "blocks": data["blocks"]}
+            logger.debug("%s ZEC stats unavailable: HTTP %s", name, resp.status_code)
+        except Exception as e:
+            logger.debug("%s ZEC stats fetch failed: %s", name, e)
+    return {}
+
+
 @app.route("/api/tools/difficulty", methods=["GET"])
 @login_required
 def difficulty_history():
@@ -1032,12 +1051,8 @@ def difficulty_history():
                     }
 
         elif algo == "Equihash":
-            resp = req.get(
-                "https://api.blockchair.com/zcash/stats",
-                timeout=10,
-            )
-            if resp.ok:
-                data = resp.json().get("data", {})
+            data = _fetch_zec_stats(req)
+            if data:
                 results["coin"] = "ZEC"
                 results["algorithm"] = "Equihash"
                 results["current_difficulty"] = data.get("difficulty")
