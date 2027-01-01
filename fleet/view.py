@@ -804,7 +804,9 @@ def build_fleet(inventory_miners=None, inventory_locations=None) -> dict:
     clore_usd = (accounts.get("clore:wallets") or {}).get("data", {}).get("clore_usd")
     inventory =_inventory_index(inventory_miners, inventory_locations)
     matched_inventory_ids = set()
-    healthy_sources = {s["source"] for s in source_health(data["sources"]) if s["state"] == "ok"}
+    health = source_health(data["sources"])
+    healthy_sources = {s["source"] for s in health if s["state"] == "ok"}
+    down_sources = {s["source"] for s in health if s["state"] in ("error", "stale")}
 
     # Group rows from different sources that describe the same machine (by name)
     groups: dict[str, list[dict]] = {}
@@ -843,6 +845,8 @@ def build_fleet(inventory_miners=None, inventory_locations=None) -> dict:
         quiet_s = min((a for a in (_age_s(m.get("fetched_at")) for m in members) if a is not None),
                       default=None)
         lost = len(stale) == len(members) and quiet_s is not None and quiet_s > LOST_AFTER_S
+        reader_down = (sorted(stale) if len(stale) == len(members) and set(stale) <= down_sources
+                       else [])
 
         running = device.get("running") if device and device.get("running") is not None else (
             pool.get("running") if pool else None)
@@ -856,6 +860,9 @@ def build_fleet(inventory_miners=None, inventory_locations=None) -> dict:
         if lost_running:
             running = None
             status = f"no data for {quiet_s / 3600:.0f} h"
+            if reader_down:
+                status = (f"last seen running; the {', '.join(reader_down)} reader has been down "
+                          f"for {quiet_s / 3600:.0f} h")
 
         algorithm = None
         kryptex_coin = None
@@ -926,6 +933,10 @@ def build_fleet(inventory_miners=None, inventory_locations=None) -> dict:
         if lost_running:
             expected_basis = (f"No data from {', '.join(sorted(by_source))} for "
                               f"{quiet_s / 3600:.0f} h: income not counted until it reports again")
+            if reader_down:
+                expected_basis = (f"The {', '.join(reader_down)} reader has been down for "
+                                  f"{quiet_s / 3600:.0f} h; the machine was running when last seen. "
+                                  "Income not counted until the reader is back")
         elif pool_mismatch and not hashrate:
             expected_basis = ("The miner reports hashrate but the pool sees none from this worker: "
                               "check the pool address and worker name on the miner")
@@ -1030,6 +1041,7 @@ def build_fleet(inventory_miners=None, inventory_locations=None) -> dict:
             "net_marginal_usd_day": net_marginal,
             "net_loaded_usd_day": net_loaded,
             "stale_sources": stale,
+            "reader_down": reader_down,
             "observed_at": (device or pool).get("observed_at"),
             "detail": {m["source"]: m.get("extra") for m in members},
         })
@@ -1110,7 +1122,7 @@ def build_fleet(inventory_miners=None, inventory_locations=None) -> dict:
     for a in data["accounts"]:
         if (a["account_key"] in ("powerpool:payrates", "electricity:rates", "electricity:realtime",
                                  "kryptex:rates", "climate:basement", "fancontrol:basement",
-                                 "alerts:active", "alerts:state")
+                                 "alerts:active", "alerts:state", "alerts:log")
                 or a["account_key"].startswith(("gputemps:", "pdu:"))):
             continue
         d = a["data"]

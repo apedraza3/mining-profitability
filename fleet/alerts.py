@@ -56,6 +56,8 @@ def _problems(fleet: dict, snap: dict) -> list[tuple[str, str, str]]:
                         "earns nothing: check the pool address and worker name on the miner."))
         if r.get("running") is False:
             out.append((f"down:{r['name']}", "down", f"{r['name']} is not running ({r.get('status')})"))
+        elif r.get("reader_down"):
+            pass
         elif r.get("stale_sources") and set(r["stale_sources"]) >= set(r.get("sources") or []):
             out.append((f"down:{r['name']}", "down",
                         f"{r['name']}: no fresh data from {', '.join(r['stale_sources'])}"))
@@ -89,8 +91,13 @@ def _problems(fleet: dict, snap: dict) -> list[tuple[str, str, str]]:
 
     for s in fleet.get("sources") or []:
         if s.get("configured") and s.get("state") in ("error", "stale"):
+            blind = sorted(r["name"] for r in fleet.get("machines") or []
+                           if s["source"] in (r.get("reader_down") or []))
             out.append((f"source:{s['source']}", "source",
-                        f"Data source {s['source']} is {s['state']}: {(s.get('last_error') or '')[:120]}"))
+                        f"Data source {s['source']} is {s['state']}: {(s.get('last_error') or '')[:120]}"
+                        + (f" Not a machine fault: {', '.join(blind)} "
+                           f"{'was' if len(blind) == 1 else 'were'} running when last seen and "
+                           "cannot be read until it is back." if blind else "")))
     # The PDUs carry all of the basement's crypto power. The pdu source only errors when
     # every PDU fails, so one going quiet needs its own alert.
     for name in ((fleet.get("summary") or {}).get("basement_power") or {}).get("missing") or []:
@@ -189,6 +196,19 @@ def evaluate(problems, now, state, hold=HOLD, remind_s=REMIND_S):
     return messages, active
 
 
+LOG_KEEP = 200
+
+
+def record(messages: list[str], now: float):
+    try:
+        log = (store.read_account("alerts:log") or {}).get("events") or []
+        at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+        log.extend({"at": at, "text": m} for m in messages)
+        store.upsert_account("alerts:log", "alerts", {"events": log[-LOG_KEEP:]})
+    except Exception as e:
+        logger.warning("Could not save the alert log: %s", e)
+
+
 def load_state(now: float):
     global _loaded
     if _loaded:
@@ -211,6 +231,8 @@ def tick(fleet: dict | None = None):
     load_state(now)
     messages, active = evaluate(_problems(fleet, snap), now, _state)
     store.upsert_account("alerts:state", "alerts", {"saved_at": now, "state": _state})
+    if messages:
+        record(messages, now)
     chans = channels()
     errors = send("Fleet Now\n" + "\n".join(messages), chans) if messages and chans else []
     store.upsert_account("alerts:active", "alerts", {

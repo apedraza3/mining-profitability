@@ -592,9 +592,15 @@ class DemandRateFromBills(unittest.TestCase):
             @classmethod
             def now(cls, tz=None):
                 return datetime(2027, 1, 2, 18, tzinfo=timezone.utc)
+
+        class Dec(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime(2026, 12, 20, 18, tzinfo=timezone.utc)
         with mock.patch.object(view.store, "read_all", return_value=state), \
                 mock.patch.object(view.bills, "summary", return_value=dict(bill)):
-            now = view.build_fleet([], [])["summary"]
+            with mock.patch.object(view, "datetime", Dec):
+                now = view.build_fleet([], [])["summary"]
             with mock.patch.object(view, "datetime", Jan):
                 jan = view.build_fleet([], [])["summary"]
         self.assertAlmostEqual(now["demand_rate_kw_month"], round(15.38 * 1.067, 4))
@@ -1280,6 +1286,35 @@ class ReviewFixes(unittest.TestCase):
         short = self.build([self.pool(age=1200)], sources=[])["machines"][0]   # a short gap still counts
         self.assertTrue(short["running"])
         self.assertIsNotNone(short["expected_usd_day"])
+
+    def test_reader_outage_is_not_a_machine_fault(self):
+        down = [{"source": "powerpool", "configured": 1, "consecutive_failures": 4,
+                 "last_success": iso(3 * 3600), "last_error": "HTTP 502"}]
+        f = self.build([self.pool(age=3 * 3600)], sources=down)
+        row = f["machines"][0]
+        self.assertEqual(row["reader_down"], ["powerpool"])
+        self.assertEqual(row["status"], "last seen running; the powerpool reader has been down for 3 h")
+        self.assertIsNone(row["expected_usd_day"])
+        problems = {k: m for k, _, m in alerts._problems(f, {"machines": [], "accounts": []})}
+        self.assertNotIn("down:Z9", problems)
+        self.assertIn("Not a machine fault: Z9 was running when last seen", problems["source:powerpool"])
+        early = self.build([self.pool(age=1200)], sources=down)
+        self.assertEqual(early["machines"][0]["reader_down"], ["powerpool"])
+        self.assertNotIn("down:Z9", {k for k, _, _ in alerts._problems(early, {"machines": [], "accounts": []})})
+        healthy = self.build([self.pool(age=3 * 3600)])["machines"][0]
+        self.assertEqual(healthy["reader_down"], [])
+        self.assertEqual(healthy["status"], "no data for 3 h")
+
+    def test_alert_messages_are_kept_with_their_times(self):
+        saved = {}
+        with mock.patch.object(alerts.store, "read_account", side_effect=lambda k: saved.get(k)), \
+                mock.patch.object(alerts.store, "upsert_account",
+                                  side_effect=lambda k, s, d: saved.__setitem__(k, d)):
+            alerts.record(["a"], 0)
+            alerts.record(["b"] * (alerts.LOG_KEEP + 5), 60)
+        events = saved["alerts:log"]["events"]
+        self.assertEqual(len(events), alerts.LOG_KEEP)
+        self.assertEqual(events[-1], {"at": "1970-01-01T00:01:00Z", "text": "b"})
 
     # 9: Kryptex
     def test_kryptex_keeps_last_good_rate_for_a_day(self):
